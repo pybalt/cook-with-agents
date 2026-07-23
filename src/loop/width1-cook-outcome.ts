@@ -5,6 +5,7 @@ import {
   saveSession,
   writeReview,
 } from "../kitchen/state.js";
+import { finalizeDishTerminalState } from "../kitchen/service-summary.js";
 import type { ParallelCookOutcome } from "./rank-parallel.js";
 import { escalateTransportExhaustion } from "./transport-retry.js";
 
@@ -39,12 +40,12 @@ export function handleWidth1CookOutcome(
     case "blocked":
       writeCookBlockedReview(config, session, outcome.output, phase);
       session.phase = "failed";
-      saveSession(config, session);
+      finalizeDishTerminalState(config, session);
       log(config, session, "grease fire on the line — cook yelled BLOCKED");
       return "stop";
     case "no-ready-step":
       session.phase = "failed";
-      saveSession(config, session);
+      finalizeDishTerminalState(config, session);
       log(config, session, "no ready plan step for rank wave");
       return "stop";
     case "merge-conflict":

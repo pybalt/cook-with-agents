@@ -67,6 +67,7 @@ export interface SessionState {
   mergeAuditNotes?: string;
   recoveryNotes?: string;
   serviceSummaryPath?: string;
+  sourceCheckoutPath?: string;
   startedAt: string;
   updatedAt: string;
   lastVerdict?: Verdict;

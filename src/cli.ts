@@ -2,11 +2,8 @@
 import { loadConfig, printHelp } from "./config/config.js";
 import { runGrillLoop } from "./loop/loop.js";
 import { printDishes, printStatus } from "./cli/sessions-cli.js";
-
-const NOT_IMPLEMENTED_COMMANDS = {
-  wait: "cook wait is not implemented yet",
-  integrate: "cook integrate is not implemented yet",
-} as const;
+import { runWaitCommand } from "./cli/wait-cli.js";
+import { runIntegrateCommand } from "./cli/integrate-cli.js";
 
 async function main(): Promise<void> {
   const config = loadConfig(process.argv.slice(2));
@@ -29,9 +26,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (config.command === "wait" || config.command === "integrate") {
-    console.error(NOT_IMPLEMENTED_COMMANDS[config.command]);
-    process.exit(1);
+  if (config.command === "wait") {
+    const exitCode = await runWaitCommand(config);
+    process.exit(exitCode);
+  }
+
+  if (config.command === "integrate") {
+    const exitCode = runIntegrateCommand(config);
+    process.exit(exitCode);
   }
 
   console.log(

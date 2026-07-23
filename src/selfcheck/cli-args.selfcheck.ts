@@ -463,11 +463,15 @@ function runCliArgsSelfcheck(): void {
     const result = spawnSync(process.execPath, [resolve(process.cwd(), "dist/cli.js"), command], {
       encoding: "utf8",
     });
-    assert(result.status === 1, `cook ${command} should exit 1`);
+    assert(result.status === 1, `cook ${command} should exit 1 without CURRENT dish`);
     const output = `${result.stderr ?? ""}${result.stdout ?? ""}`;
     assert(
-      output.includes(`cook ${command} is not implemented yet`),
-      `cook ${command} should print not-implemented message`,
+      !output.includes(`cook ${command} is not implemented yet`),
+      `cook ${command} must not print not-implemented stub`,
+    );
+    assert(
+      output.includes("No dish id") || output.includes("CURRENT"),
+      `cook ${command} should report missing dish resolution`,
     );
   }
 }

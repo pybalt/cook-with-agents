@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { GrillConfig, GrillRunOptions, SessionState, TestResult } from "../types/types.js";
 import { createAgentProvider } from "../agents/create-agent-provider.js";
@@ -34,6 +35,7 @@ import {
 } from "../kitchen/state.js";
 import { redactSecrets } from "../kitchen/secrets.js";
 import { acquireHarnessLock } from "../kitchen/lock.js";
+import { finalizeDishTerminalState } from "../kitchen/service-summary.js";
 import { parseRunTestsChildOutput } from "../plating/run-tests-parse.js";
 import {
   formatPlatingFailureLog,
@@ -439,7 +441,7 @@ async function runTestCycle(
     if (verdict === "DONE") {
       completeCurrentPlanSlice(harnessConfig, session, { finalize: true });
       session.phase = "done";
-      saveSession(harnessConfig, session);
+      finalizeDishTerminalState(harnessConfig, session);
       log(harnessConfig, session, "service complete — kitchen closed");
       return "stopped";
     }
@@ -462,7 +464,7 @@ async function runTestCycle(
     if (session.fixAttempts >= harnessConfig.maxFixAttemptsPerSlice) {
       writeFixAttemptsExhaustedReview(harnessConfig, session);
       session.phase = "failed";
-      saveSession(harnessConfig, session);
+      finalizeDishTerminalState(harnessConfig, session);
       log(harnessConfig, session, "86'd this dish — kitchen stopped");
       return "stopped";
     }
@@ -490,7 +492,7 @@ async function runTestCycle(
 
   if (!accepted) {
     session.phase = "failed";
-    saveSession(harnessConfig, session);
+    finalizeDishTerminalState(harnessConfig, session);
     log(harnessConfig, session, "86'd this dish — kitchen stopped");
   }
 
@@ -514,6 +516,11 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
 
     let session = options.resume ? loadSession(config) : null;
     let loopEntry: LoopEntry = "new-slice";
+
+    if (session && !session.sourceCheckoutPath) {
+      session.sourceCheckoutPath = resolve(sourceCheckout);
+      saveSession(config, session);
+    }
 
     if (session) {
       const deleted = pruneSessions(config, session.sessionId);
@@ -786,7 +793,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         session.phase !== "recovery"
       ) {
         session.phase = "failed";
-        saveSession(config, session);
+        finalizeDishTerminalState(config, session);
         log(config, session, "86'd this dish — kitchen stopped");
       }
     } finally {

@@ -197,6 +197,7 @@ function runStateSelfcheck(): void {
       mergeAuditNotes: "child audit passed",
       recoveryNotes: "replan after plate fail",
       serviceSummaryPath: ".kitchen/dishes/x/SUMMARY.md",
+      sourceCheckoutPath: "/tmp/source-checkout",
     };
     saveSession(legacyConfig, extendedState);
     const persisted = JSON.parse(
@@ -222,6 +223,10 @@ function runStateSelfcheck(): void {
     assert(
       persisted.serviceSummaryPath === ".kitchen/dishes/x/SUMMARY.md",
       "extended session should persist serviceSummaryPath",
+    );
+    assert(
+      persisted.sourceCheckoutPath === "/tmp/source-checkout",
+      "extended session should persist sourceCheckoutPath",
     );
   } finally {
     rmSync(legacySessionDir, { recursive: true, force: true });

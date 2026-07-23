@@ -1,0 +1,260 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { GrillConfig, SessionState } from "../types/types.js";
+import { runIntegrateCommand } from "../cli/integrate-cli.js";
+import { runWaitCommand } from "../cli/wait-cli.js";
+import {
+  ensureParentWorktree,
+  createProcessGitRunner,
+  runGitOrThrow,
+  type GitRunner,
+  type WorktreeContext,
+} from "../kitchen/worktrees/index.js";
+import {
+  finalizeDishTerminalState,
+  readServiceSummary,
+} from "../kitchen/service-summary.js";
+import {
+  integrateParentIntoSourceCheckout,
+} from "../kitchen/integrate.js";
+import {
+  pathFor,
+  saveSession,
+  writeCurrentSessionId,
+} from "../kitchen/state.js";
+
+function assert(condition: boolean, message: string): void {
+  if (!condition) {
+    throw new Error(`wait-integrate selfcheck failed: ${message}`);
+  }
+}
+
+const DISH_ID = "20260101T000000Z-aaaa";
+
+function makeConfig(cwd: string, kitchenDir: string): GrillConfig {
+  return {
+    chef: { id: "test" },
+    cook: { id: "test" },
+    cwd,
+    kitchenDir,
+    testCommand: "true",
+    testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
+    maxIterations: 1,
+    maxFixAttemptsPerSlice: 1,
+    maxParallelSteps: 4,
+    maxTransportRetries: 3,
+    persistExecutorSession: true,
+    sessionTtlDays: 15,
+    maxSessions: 10,
+    apiKey: "test",
+  };
+}
+
+function initGitRepo(repoPath: string, git: GitRunner): void {
+  runGitOrThrow(git, repoPath, ["init"]);
+  runGitOrThrow(git, repoPath, ["config", "user.email", "wait-integrate@test"]);
+  runGitOrThrow(git, repoPath, ["config", "user.name", "wait integrate selfcheck"]);
+  writeFileSync(join(repoPath, "base.txt"), "base\n");
+  runGitOrThrow(git, repoPath, ["add", "base.txt"]);
+  runGitOrThrow(git, repoPath, ["commit", "-m", "init"]);
+}
+
+function writeSession(
+  config: GrillConfig,
+  session: SessionState,
+): void {
+  mkdirSync(pathFor(config, session.sessionId, "session.json").replace(/session\.json$/, ""), {
+    recursive: true,
+  });
+  saveSession(config, session);
+}
+
+async function runWaitIntegrateSelfcheck(): Promise<void> {
+  const cwd = mkdtempSync(join(tmpdir(), "wait-integrate-selfcheck-"));
+  const kitchenDir = ".kitchen-wait-integrate";
+  const config = makeConfig(cwd, kitchenDir);
+
+  try {
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    writeCurrentSessionId(config, DISH_ID);
+
+    const pending = runWaitCommand({ ...config, command: "wait", resume: false, force: false, dryRun: false, spec: "", dishId: DISH_ID });
+    const pendingTimer = setTimeout(() => {
+      const doneSession: SessionState = {
+        sessionId: DISH_ID,
+        spec: "spec",
+        phase: "done",
+        iteration: 1,
+        sliceIndex: 1,
+        fixAttempts: 0,
+        parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
+        lastVerdict: "DONE",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      finalizeDishTerminalState(config, doneSession);
+    }, 80);
+    const waitExit = await pending;
+    clearTimeout(pendingTimer);
+    assert(waitExit === 0, "wait should exit 0 on done");
+    const summary = readServiceSummary(config, DISH_ID);
+    assert(summary !== null && summary.includes("Phase: done"), "wait should print settled summary");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "failed",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 1,
+      parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    finalizeDishTerminalState(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "failed",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 1,
+      parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const failedExit = await runWaitCommand({
+      ...config,
+      command: "wait",
+      resume: false,
+      force: false,
+      dryRun: false,
+      spec: "",
+      dishId: DISH_ID,
+    });
+    assert(failedExit === 1, "wait should exit non-zero on failed");
+
+    const sourceCheckout = mkdtempSync(join(tmpdir(), "wait-integrate-source-"));
+    const git = createProcessGitRunner();
+    initGitRepo(sourceCheckout, git);
+    const integrateConfig = makeConfig(sourceCheckout, kitchenDir);
+    const dishSessionDir = resolve(sourceCheckout, kitchenDir, "dishes", DISH_ID);
+    mkdirSync(dishSessionDir, { recursive: true });
+    const ctx: WorktreeContext = {
+      sourceCheckout,
+      dishSessionDir,
+      sessionId: DISH_ID,
+    };
+    const parent = ensureParentWorktree(ctx, git);
+    writeFileSync(join(parent.path, "feature.txt"), "from parent\n");
+    runGitOrThrow(git, parent.path, ["add", "feature.txt"]);
+    runGitOrThrow(git, parent.path, ["commit", "-m", "parent feature"]);
+
+    const doneSession: SessionState = {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: parent.path,
+      sourceCheckoutPath: sourceCheckout,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(integrateConfig, doneSession);
+
+    const clean = integrateParentIntoSourceCheckout(integrateConfig, doneSession, git);
+    assert(clean.status === "success", "clean integrate should succeed");
+    assert(
+      existsSync(join(sourceCheckout, "feature.txt")),
+      "integrated changes should appear in source checkout",
+    );
+    const cliExit = runIntegrateCommand({
+      ...integrateConfig,
+      command: "integrate",
+      resume: false,
+      force: false,
+      dryRun: false,
+      spec: "",
+      dishId: DISH_ID,
+    });
+    assert(cliExit === 0, "integrate CLI should exit 0 on already-merged clean state");
+
+    const conflictSource = mkdtempSync(join(tmpdir(), "wait-integrate-conflict-"));
+    initGitRepo(conflictSource, git);
+
+    const conflictDishId = "20260101T000001Z-bbbb";
+    const conflictConfig = makeConfig(conflictSource, kitchenDir);
+    const conflictDishDir = resolve(conflictSource, kitchenDir, "dishes", conflictDishId);
+    mkdirSync(conflictDishDir, { recursive: true });
+    const conflictCtx: WorktreeContext = {
+      sourceCheckout: conflictSource,
+      dishSessionDir: conflictDishDir,
+      sessionId: conflictDishId,
+    };
+    const conflictParent = ensureParentWorktree(conflictCtx, git);
+    writeFileSync(join(conflictParent.path, "shared.txt"), "parent version\n");
+    runGitOrThrow(git, conflictParent.path, ["add", "shared.txt"]);
+    runGitOrThrow(git, conflictParent.path, ["commit", "-m", "parent shared"]);
+
+    writeFileSync(join(conflictSource, "shared.txt"), "source version\n");
+    runGitOrThrow(git, conflictSource, ["add", "shared.txt"]);
+    runGitOrThrow(git, conflictSource, ["commit", "-m", "source shared"]);
+
+    const conflictSession: SessionState = {
+      sessionId: conflictDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: conflictParent.path,
+      sourceCheckoutPath: conflictSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(conflictConfig, conflictSession);
+
+    const conflict = integrateParentIntoSourceCheckout(conflictConfig, conflictSession, git);
+    assert(conflict.status === "conflict", "conflicting integrate should report conflict");
+    if (conflict.status === "conflict") {
+      assert(conflict.conflictPaths.includes("shared.txt"), "conflict paths should include shared.txt");
+    }
+    assert(
+      existsSync(conflictParent.path),
+      "parent worktree should remain after conflict",
+    );
+    const conflictCliExit = runIntegrateCommand({
+      ...conflictConfig,
+      command: "integrate",
+      resume: false,
+      force: false,
+      dryRun: false,
+      spec: "",
+      dishId: conflictDishId,
+    });
+    assert(conflictCliExit === 1, "integrate CLI should exit non-zero on conflict");
+
+    rmSync(sourceCheckout, { recursive: true, force: true });
+    rmSync(conflictSource, { recursive: true, force: true });
+  } finally {
+    const harnessPath = resolve(cwd, kitchenDir);
+    if (existsSync(harnessPath)) {
+      rmSync(harnessPath, { recursive: true, force: true });
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+await runWaitIntegrateSelfcheck();

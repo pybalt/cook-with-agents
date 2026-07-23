@@ -150,6 +150,9 @@ export interface SessionSummary {
   mtimeMs: number;
   phase?: SessionState["phase"];
   lastVerdict?: SessionState["lastVerdict"];
+  parentWorktreePath?: string;
+  serviceSummaryPath?: string;
+  currentRankId?: string;
   isCurrent: boolean;
 }
 
@@ -159,16 +162,25 @@ export function listSessionSummaries(config: GrillConfig): SessionSummary[] {
     const sessionPath = join(entry.path, "session.json");
     let phase: SessionState["phase"] | undefined;
     let lastVerdict: SessionState["lastVerdict"] | undefined;
+    let parentWorktreePath: string | undefined;
+    let serviceSummaryPath: string | undefined;
+    let currentRankId: string | undefined;
     if (existsSync(sessionPath)) {
       const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
       phase = state.phase;
       lastVerdict = state.lastVerdict;
+      parentWorktreePath = state.parentWorktreePath;
+      serviceSummaryPath = state.serviceSummaryPath;
+      currentRankId = state.currentRankId;
     }
     return {
       id: entry.id,
       mtimeMs: entry.mtimeMs,
       phase,
       lastVerdict,
+      parentWorktreePath,
+      serviceSummaryPath,
+      currentRankId,
       isCurrent: entry.id === currentId,
     };
   });
@@ -249,9 +261,8 @@ export function pruneSessions(
   return deleted;
 }
 
-export function loadSession(config: GrillConfig): SessionState | null {
-  const sessionId = readCurrentSessionId(config);
-  if (!sessionId) return null;
+export function loadSessionById(config: GrillConfig, sessionId: string): SessionState | null {
+  assertSafeSessionId(sessionId);
   const sessionPath = pathFor(config, sessionId, "session.json");
   if (!existsSync(sessionPath)) return null;
   const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
@@ -261,6 +272,20 @@ export function loadSession(config: GrillConfig): SessionState | null {
     assertSafeSessionId(state.sessionId);
   }
   return state;
+}
+
+export function resolveDishId(config: GrillConfig, dishId?: string): string | null {
+  if (dishId) {
+    assertSafeSessionId(dishId);
+    return dishId;
+  }
+  return readCurrentSessionId(config);
+}
+
+export function loadSession(config: GrillConfig): SessionState | null {
+  const sessionId = readCurrentSessionId(config);
+  if (!sessionId) return null;
+  return loadSessionById(config, sessionId);
 }
 
 export function saveSession(config: GrillConfig, session: SessionState): void {
@@ -289,6 +314,7 @@ export function initSession(config: GrillConfig, spec: string): SessionState {
     iteration: 0,
     sliceIndex: 0,
     fixAttempts: 0,
+    sourceCheckoutPath: resolve(config.cwd),
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

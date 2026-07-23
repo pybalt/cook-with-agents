@@ -30,6 +30,7 @@ function runTypesStep1Selfcheck(): void {
   assertContains(typesSource, "mergeAuditNotes?: string", "types.ts SessionState mergeAuditNotes");
   assertContains(typesSource, "recoveryNotes?: string", "types.ts SessionState recoveryNotes");
   assertContains(typesSource, "serviceSummaryPath?: string", "types.ts SessionState serviceSummaryPath");
+  assertContains(typesSource, "sourceCheckoutPath?: string", "types.ts SessionState sourceCheckoutPath");
   assertContains(typesSource, '"wait"', "types.ts GrillCommand wait");
   assertContains(typesSource, '"integrate"', "types.ts GrillCommand integrate");
   assertContains(typesSource, "dishId?: string", "types.ts GrillRunOptions dishId");
@@ -44,14 +45,10 @@ function runTypesStep1Selfcheck(): void {
   assertContains(configSource, "cook integrate [dishId]", "config.ts help integrate");
 
   const cliSource = readRepoFile("src/cli.ts");
-  assertContains(cliSource, "NOT_IMPLEMENTED_COMMANDS", "cli.ts not-implemented stubs");
-  assertContains(cliSource, "cook wait is not implemented yet", "cli.ts wait stub message");
-  assertContains(cliSource, "cook integrate is not implemented yet", "cli.ts integrate stub message");
-  assert(
-    !cliSource.includes("runGrillLoop(config)") ||
-      cliSource.indexOf("NOT_IMPLEMENTED_COMMANDS") < cliSource.indexOf("runGrillLoop(config)"),
-    "cli.ts must handle wait/integrate before runGrillLoop",
-  );
+  assertContains(cliSource, "runWaitCommand", "cli.ts wait handler");
+  assertContains(cliSource, "runIntegrateCommand", "cli.ts integrate handler");
+  assert(!cliSource.includes("cook wait is not implemented yet"), "cli.ts must not stub wait");
+  assert(!cliSource.includes("cook integrate is not implemented yet"), "cli.ts must not stub integrate");
 
   const exampleConfig = readRepoFile("cook.config.example.json");
   assertContains(exampleConfig, '"maxParallelSteps"', "cook.config.example.json maxParallelSteps key");
