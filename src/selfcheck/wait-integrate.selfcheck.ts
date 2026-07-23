@@ -191,6 +191,70 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(cliExit === 0, "integrate CLI should exit 0 on already-merged clean state");
 
+    const dirtySource = mkdtempSync(join(tmpdir(), "wait-integrate-dirty-"));
+    initGitRepo(dirtySource, git);
+    const dirtyDishId = "20260101T000002Z-cccc";
+    const dirtyConfig = makeConfig(dirtySource, kitchenDir);
+    const dirtyDishDir = resolve(dirtySource, kitchenDir, "dishes", dirtyDishId);
+    mkdirSync(dirtyDishDir, { recursive: true });
+    const dirtyCtx: WorktreeContext = {
+      sourceCheckout: dirtySource,
+      dishSessionDir: dirtyDishDir,
+      sessionId: dirtyDishId,
+    };
+    const dirtyParent = ensureParentWorktree(dirtyCtx, git);
+    writeFileSync(join(dirtyParent.path, "dirty-feature.txt"), "from parent\n");
+    runGitOrThrow(git, dirtyParent.path, ["add", "dirty-feature.txt"]);
+    runGitOrThrow(git, dirtyParent.path, ["commit", "-m", "parent dirty feature"]);
+    writeFileSync(join(dirtySource, "uncommitted.txt"), "dirty\n");
+    runGitOrThrow(git, dirtySource, ["add", "uncommitted.txt"]);
+
+    const dirtySession: SessionState = {
+      sessionId: dirtyDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: dirtyParent.path,
+      sourceCheckoutPath: dirtySource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(dirtyConfig, dirtySession);
+
+    const dirty = integrateParentIntoSourceCheckout(dirtyConfig, dirtySession, git);
+    assert(dirty.status === "error", "dirty integrate should be refused");
+    if (dirty.status === "error") {
+      assert(
+        dirty.dirtyPaths?.includes("uncommitted.txt") === true,
+        "dirty refusal should include uncommitted paths",
+      );
+    }
+
+    const missingSourceDishId = "20260101T000003Z-dddd";
+    const missingSourceConfig = makeConfig(sourceCheckout, kitchenDir);
+    const missingSession: SessionState = {
+      sessionId: missingSourceDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: parent.path,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(missingSourceConfig, missingSession);
+    const missingSource = integrateParentIntoSourceCheckout(missingSourceConfig, missingSession, git);
+    assert(missingSource.status === "error", "integrate without sourceCheckoutPath should error");
+    if (missingSource.status === "error") {
+      assert(
+        missingSource.message.includes("sourceCheckoutPath"),
+        "missing sourceCheckoutPath error should mention sourceCheckoutPath",
+      );
+    }
+
     const conflictSource = mkdtempSync(join(tmpdir(), "wait-integrate-conflict-"));
     initGitRepo(conflictSource, git);
 
@@ -247,6 +311,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     assert(conflictCliExit === 1, "integrate CLI should exit non-zero on conflict");
 
     rmSync(sourceCheckout, { recursive: true, force: true });
+    rmSync(dirtySource, { recursive: true, force: true });
     rmSync(conflictSource, { recursive: true, force: true });
   } finally {
     const harnessPath = resolve(cwd, kitchenDir);

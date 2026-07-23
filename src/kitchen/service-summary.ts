@@ -1,6 +1,12 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { parentBranchName } from "./worktrees/paths.js";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { parsePlanDag } from "../dag/index.js";
+import {
+  createProcessGitRunner,
+  parentBranchName,
+  runGitBestEffort,
+  type GitRunner,
+} from "./worktrees/index.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   harnessRelativePath,
@@ -16,6 +22,7 @@ export interface ServiceSummaryInput {
   phase: SessionState["phase"];
   parentWorktreePath?: string;
   parentBranch: string;
+  whatChangedLines: string[];
   lastVerdict?: SessionState["lastVerdict"];
   lastTestExitCode?: number;
   recoveryNotes?: string;
@@ -46,6 +53,90 @@ function describePlatingOutcome(input: ServiceSummaryInput): string {
   return "no plating outcome recorded";
 }
 
+function listCompletedPlanStepLines(config: GrillConfig, session: SessionState): string[] {
+  const planPath = pathFor(config, session.sessionId, "PLAN.md");
+  if (existsSync(planPath)) {
+    try {
+      const completed = parsePlanDag(readFileSync(planPath, "utf8")).filter((step) => step.done);
+      if (completed.length > 0) {
+        return completed.map((step) => `- Step ${step.index}: ${step.title} (id: ${step.id})`);
+      }
+    } catch {
+    }
+  }
+
+  if (session.mergedRankStepIds && session.mergedRankStepIds.length > 0) {
+    return session.mergedRankStepIds.map((stepId) => `- ${stepId}`);
+  }
+
+  return ["(no completed plan steps recorded)"];
+}
+
+function listParentDiffLines(
+  sourceCheckout: string,
+  parentBranch: string,
+  git: GitRunner,
+): string[] {
+  const branchExists =
+    runGitBestEffort(git, sourceCheckout, [
+      "show-ref",
+      "--verify",
+      `refs/heads/${parentBranch}`,
+    ]).exitCode === 0;
+  if (!branchExists) {
+    return ["(parent branch not found in source checkout)"];
+  }
+
+  const diff = runGitBestEffort(git, sourceCheckout, [
+    "diff",
+    "--name-status",
+    `HEAD...${parentBranch}`,
+  ]);
+  if (diff.exitCode !== 0) {
+    return ["(could not diff parent branch against source checkout)"];
+  }
+
+  const lines = diff.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return ["(no file changes vs source checkout HEAD)"];
+  }
+
+  return lines.map((line) => `- ${line}`);
+}
+
+function buildWhatChangedLines(
+  config: GrillConfig,
+  session: SessionState,
+  git: GitRunner = createProcessGitRunner(),
+): string[] {
+  const lines = [
+    "### Completed plan steps",
+    ...listCompletedPlanStepLines(config, session),
+    "",
+    "### Parent branch diff (vs source checkout HEAD)",
+  ];
+
+  const sourceCheckout = normalizeSourceCheckoutPath(session);
+  if (!sourceCheckout) {
+    lines.push("(source checkout path not recorded)");
+    return lines;
+  }
+
+  lines.push(...listParentDiffLines(sourceCheckout, parentBranchName(session.sessionId), git));
+  return lines;
+}
+
+function writeFileAtomic(absolutePath: string, content: string): void {
+  const directory = dirname(absolutePath);
+  mkdirSync(directory, { recursive: true });
+  const tempPath = `${absolutePath}.${process.pid}.tmp`;
+  writeFileSync(tempPath, content);
+  renameSync(tempPath, absolutePath);
+}
+
 export function buildServiceSummaryContent(input: ServiceSummaryInput): string {
   const lines = [
     "# Service Summary",
@@ -56,6 +147,9 @@ export function buildServiceSummaryContent(input: ServiceSummaryInput): string {
     "## Parent worktree",
     `Path: ${input.parentWorktreePath ?? "(not recorded)"}`,
     `Branch: ${input.parentBranch}`,
+    "",
+    "## What changed",
+    ...input.whatChangedLines,
     "",
     "## Outcome",
     `Phase: ${input.phase}`,
@@ -87,12 +181,14 @@ export function buildServiceSummaryContent(input: ServiceSummaryInput): string {
 export function buildServiceSummaryInput(
   config: GrillConfig,
   session: SessionState,
+  git: GitRunner = createProcessGitRunner(),
 ): ServiceSummaryInput {
   return {
     dishId: session.sessionId,
     phase: session.phase,
     parentWorktreePath: session.parentWorktreePath,
     parentBranch: parentBranchName(session.sessionId),
+    whatChangedLines: buildWhatChangedLines(config, session, git),
     lastVerdict: session.lastVerdict,
     lastTestExitCode: session.lastTestExitCode,
     recoveryNotes: session.recoveryNotes,
@@ -107,7 +203,7 @@ export function writeServiceSummary(config: GrillConfig, session: SessionState):
   if (previous === content) {
     return absolutePath;
   }
-  writeFileSync(absolutePath, content);
+  writeFileAtomic(absolutePath, content);
   return absolutePath;
 }
 
@@ -129,9 +225,7 @@ export function finalizeDishTerminalState(config: GrillConfig, session: SessionS
   log(config, session, `service summary written to ${session.serviceSummaryPath}`);
 }
 
-export function resolveSourceCheckoutPath(
-  config: GrillConfig,
-  session: SessionState,
-): string {
-  return resolve(session.sourceCheckoutPath ?? config.cwd);
+export function normalizeSourceCheckoutPath(session: SessionState): string | null {
+  const raw = session.sourceCheckoutPath?.trim();
+  return raw ? resolve(raw) : null;
 }

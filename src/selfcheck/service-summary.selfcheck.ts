@@ -66,6 +66,13 @@ function runServiceSummarySelfcheck(): void {
     phase: "done",
     parentWorktreePath: ".kitchen/dishes/20260101T000000Z-aaaa/trees/parent",
     parentBranch: "dish/20260101T000000Z-aaaa/parent",
+    whatChangedLines: [
+      "### Completed plan steps",
+      "- Step 11: Plate the summary (id: handoff)",
+      "",
+      "### Parent branch diff (vs source checkout HEAD)",
+      "- A\tfeature.txt",
+    ],
     lastVerdict: "DONE",
     lastTestExitCode: 0,
     recoveryNotes: "transport retry on implement",
@@ -75,6 +82,9 @@ function runServiceSummarySelfcheck(): void {
   assert(content.includes("20260101T000000Z-aaaa"), "summary should include dish id");
   assert(content.includes("trees/parent"), "summary should include parent path");
   assert(content.includes("dish/20260101T000000Z-aaaa/parent"), "summary should include parent branch");
+  assert(content.includes("## What changed"), "summary should include what changed section");
+  assert(content.includes("Step 11: Plate the summary"), "summary should include completed plan steps");
+  assert(content.includes("feature.txt"), "summary should include parent diff paths");
   assert(content.includes("Phase: done"), "summary should include phase");
   assert(content.includes("Last verdict: DONE"), "summary should include last verdict");
   assert(content.includes("plating passed"), "summary should include plating outcome");
@@ -121,6 +131,7 @@ function runServiceSummarySelfcheck(): void {
     assert(persisted.serviceSummaryPath === session.serviceSummaryPath, "serviceSummaryPath should persist");
     const readBack = readServiceSummary(config, dishId);
     assert(readBack !== null && readBack.includes("Phase: failed"), "failed summary should be readable");
+    assert(readBack !== null && readBack.includes("## What changed"), "written summary should include what changed section");
   } finally {
     const harnessPath = resolve(cwd, config.kitchenDir);
     if (existsSync(harnessPath)) {

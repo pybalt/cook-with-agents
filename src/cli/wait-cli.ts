@@ -19,10 +19,6 @@ function isTerminalPhase(phase: SessionState["phase"]): boolean {
   return TERMINAL_PHASES.has(phase);
 }
 
-export function formatWaitResumeMessage(phase: SessionState["phase"]): string {
-  return `Dish is still in phase=${phase} — run cook --resume to continue the harness`;
-}
-
 export async function runWaitCommand(config: GrillRunOptions): Promise<number> {
   const dishId = resolveDishId(config, config.dishId);
   if (!dishId) {

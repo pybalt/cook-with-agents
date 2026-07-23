@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import {
   createProcessGitRunner,
   parentBranchName,
@@ -6,7 +5,7 @@ import {
   type GitRunner,
 } from "./worktrees/index.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
-import { resolveSourceCheckoutPath } from "./service-summary.js";
+import { normalizeSourceCheckoutPath } from "./service-summary.js";
 
 export interface IntegrateSuccess {
   status: "success";
@@ -20,6 +19,7 @@ export interface IntegrateConflict {
 export interface IntegrateError {
   status: "error";
   message: string;
+  dirtyPaths?: string[];
 }
 
 export type IntegrateResult = IntegrateSuccess | IntegrateConflict | IntegrateError;
@@ -63,6 +63,15 @@ function parentBranchExists(
   );
 }
 
+function parseDirtyTrackedPaths(stdout: string): string[] {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0)
+    .filter((line) => !line.startsWith("??"))
+    .map((line) => line.slice(3).trim());
+}
+
 export function integrateParentIntoSourceCheckout(
   config: GrillConfig,
   session: SessionState,
@@ -82,7 +91,14 @@ export function integrateParentIntoSourceCheckout(
     };
   }
 
-  const sourceCheckout = resolveSourceCheckoutPath(config, session);
+  const sourceCheckout = normalizeSourceCheckoutPath(session);
+  if (!sourceCheckout) {
+    return {
+      status: "error",
+      message: "Dish has no sourceCheckoutPath — cannot integrate",
+    };
+  }
+
   const branch = parentBranchName(session.sessionId);
 
   if (!parentBranchExists(git, sourceCheckout, branch)) {
@@ -99,6 +115,15 @@ export function integrateParentIntoSourceCheckout(
     return {
       status: "error",
       message: status.stderr.trim() || "git status failed before merge",
+    };
+  }
+
+  const dirtyPaths = parseDirtyTrackedPaths(status.stdout);
+  if (dirtyPaths.length > 0) {
+    return {
+      status: "error",
+      message: "Source checkout has uncommitted changes — commit or stash before integrate",
+      dirtyPaths,
     };
   }
 

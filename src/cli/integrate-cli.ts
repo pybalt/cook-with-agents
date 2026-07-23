@@ -33,5 +33,11 @@ export function runIntegrateCommand(config: GrillRunOptions): number {
   }
 
   console.error(result.message);
+  if (result.dirtyPaths && result.dirtyPaths.length > 0) {
+    console.error("Dirty paths:");
+    for (const dirtyPath of result.dirtyPaths) {
+      console.error(`  ${dirtyPath}`);
+    }
+  }
   return 1;
 }
