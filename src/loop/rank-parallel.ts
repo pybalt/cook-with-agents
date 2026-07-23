@@ -288,6 +288,7 @@ export async function runSerializedChildMerges(
   stepIds: readonly string[],
   deps: RankParallelDeps = {},
 ): Promise<ChildMergeOutcome> {
+  const mergedStepIds: string[] = [];
   for (const stepId of stepIds) {
     const outcome = await runChildAuditAndMerge(
       sourceCheckout,
@@ -297,8 +298,18 @@ export async function runSerializedChildMerges(
       deps,
     );
     if (outcome.type !== "merged") {
+      if (mergedStepIds.length > 0) {
+        removeMergedChildren(
+          sourceCheckout,
+          harnessConfig,
+          session,
+          mergedStepIds,
+          deps,
+        );
+      }
       return outcome;
     }
+    mergedStepIds.push(stepId);
   }
   return { type: "merged" };
 }
