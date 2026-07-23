@@ -17,9 +17,9 @@ Local CLI that orchestrates a **parallel DAG kitchen**: a **chef** plans an expl
 
 ```
 open Dish → parent worktree under .kitchen/dishes/<id>/trees/
-chef plans DAG in PLAN.md (## Ready Steps = current rank)
+chef plans DAG in PLAN.md (checklist with stable ids + depends_on)
 for each rank (up to maxParallelSteps):
-  child worktree per Step → cook implements → merge audit (child) → merge to parent → delete child
+  child worktree per Step → cook implements + commits → merge audit (child) → merge branch tip to parent → delete child
   merge audit (parent) → plate Courses on parent → review (chef)
   PASS: next rank | FAIL: recovery → chef replans → relaunch
 DONE → SUMMARY.md; integrate is explicit (cook integrate)
@@ -87,9 +87,11 @@ node dist/cli.js "Spec" --cwd . --test npm run typecheck --test npm test
 
 ## Parent and child worktrees
 
-When a Dish opens, the harness creates a **parent worktree** from `--cwd` under `.kitchen/dishes/<id>/trees/parent`. Each Step in a rank cooks in its own **child worktree** (e.g. `trees/step-<id>`), merges into the parent after chef **merge audit**, then the child is deleted.
+When a Dish opens, the harness creates a **parent worktree** from `--cwd` under `.kitchen/dishes/<id>/trees/parent`. Each Step in a rank cooks in its own **child worktree** (e.g. `trees/step-<id>`, branch `dish/<id>/step-<id>`), merges into the parent after chef **merge audit**, then the child is deleted.
 
-Parallel Steps in the same rank run up to `maxParallelSteps` (default **4**, config + CLI). The scheduler reads the DAG from `PLAN.md` and the `## Ready Steps` section for the current rank.
+The harness merges the **committed tip of the child branch** — dirty or untracked files in a child never land. Cook prompts instruct committing (`git add -A` + `git commit`) before finishing; a child with uncommitted work is the most common cause of a merge-audit FIX loop.
+
+Parallel Steps in the same rank run up to `maxParallelSteps` (default **4**, config + CLI). The scheduler computes ready ranks directly from the `PLAN.md` checklist (`(id: …)` + `depends_on: […]`, done state `[x]`) — no separate section is parsed for scheduling.
 
 `kitchen.lock` is scoped to the source checkout (`--cwd`). Stale locks from dead PIDs are reclaimed automatically. Interrupted dishes resume with `cook --resume` without `--force` when policy allows.
 
@@ -150,8 +152,9 @@ Optional in source checkout (`--cwd`): `cook.config.json` or `.cook.config.json`
 - Checklist with stable step ids and dependencies, e.g.  
   `- [ ] Step 1: … (id: types)`  
   `- [ ] Step 2: … (id: auth) depends_on: [types]`
-- `## Ready Steps` lists the current rank (replaces sole `## Current Step` as the harness contract)
-- Each cook receives exactly one Step in its child worktree
+- The scheduler derives ready ranks from this checklist (`parsePlanDag` + `selectReadyRank`); once any step has an explicit id, a step without `depends_on` is a root and may start immediately in parallel
+- `## Current Step` holds Files + acceptance criteria for the step(s) about to cook (grouped by id when several are ready); the harness clears it on DONE. A `## Ready Steps` section is informative only — nothing parses it
+- Each cook receives exactly one Step assignment in its own child worktree and must commit before finishing
 
 ### Verdicts
 
@@ -170,7 +173,7 @@ Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `chef-merge-audit-child.t
 ## Handoff: wait and integrate
 
 - **DONE** writes `SUMMARY.md` (what changed, parent branch/path, plating outcome, integrate command). Parent worktree stays in place.
-- `cook wait [dishId]` blocks until phase is `done` or `failed`, prints `SUMMARY.md`, exit 0 on DONE
+- `cook wait [dishId]` blocks until phase is `done` or `failed`, prints `SUMMARY.md`, exit 0 on DONE. If a settled dish is missing `SUMMARY.md` (e.g. finished under an older harness), `wait` backfills it and updates `serviceSummaryPath` in `session.json`
 - `cook integrate [dishId]` merges the parent branch into the original source checkout; conflicts surfaced clearly; not automatic on DONE
 
 ## Resume phases
@@ -216,6 +219,9 @@ All must exit 0 (`--dry-run` needs `CURSOR_API_KEY`; it prints the PLAN path).
 | Run.log frozen, phase stuck | Transport disconnect / crash | `cook --resume`; check `recoveryNotes` in status |
 | Plating ENOENT on Windows | npm shim not directly spawnable | Automatic `cmd /c` retry; keep commands argv-safe |
 | Integrate conflict | Diverged source checkout | Resolve conflicts manually; parent worktree left intact |
+| Integrate refused: dirty source checkout | Uncommitted/untracked files in `--cwd` | Commit, stash, or gitignore them (e.g. stray log files), then retry |
+| Merge audit FIX loops on one step | Child work uncommitted, or child based on stale parent baseline | Check `git -C trees/step-<id> status` and `git log parent..child`; cook prompts now enforce commit + rebase |
+| `SUMMARY.md` missing on settled dish | Dish finished under older harness | `cook wait <id>` backfills the summary |
 
 ## Source layout
 

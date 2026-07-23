@@ -1,5 +1,6 @@
 import type { AgentRunHooks } from "../agents/hooks.js";
 import { appendMergeAuditNotes, saveSession } from "../kitchen/state.js";
+import { childBranchName, parentBranchName } from "../kitchen/worktrees/index.js";
 import {
   chefMergeAuditChildPrompt,
   chefMergeAuditParentPrompt,
@@ -23,6 +24,10 @@ function mergeAuditPromptVars(
   return {
     stepId,
     planPath: `${config.kitchenDir}/dishes/${id}/PLAN.md`,
+    childWorktreePath: session.childWorktreePaths?.[stepId] ?? "(child worktree path not recorded)",
+    parentWorktreePath: session.parentWorktreePath ?? config.cwd,
+    childBranch: childBranchName(id, stepId),
+    parentBranch: parentBranchName(id),
   };
 }
 

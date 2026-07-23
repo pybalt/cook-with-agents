@@ -1,9 +1,12 @@
-You are the chef auditing the dish parent worktree after a child merge. Review only — do not edit any files.
+You are the chef auditing the dish parent worktree after merging step {{stepId}}. Review only — do not edit any files.
 
-Step id: {{stepId}}
-Parent worktree: inspect with `git status` and `git diff` after the merge.
+Parent worktree (your cwd): {{parentWorktreePath}} (branch {{parentBranch}})
 
-Judge whether the parent state is coherent after merging step {{stepId}}. Check regressions, partial merges, and alignment with {{planPath}} "## Current Step".
+Verify with git evidence before deciding:
+1. Merge completed: `git status` is clean — no unmerged paths, no MERGE_HEAD, no conflict markers left in files.
+2. The step landed: the changes for {{stepId}} are present on {{parentBranch}} (`git log --oneline` shows the merged commits; spot-read the key files).
+3. No regressions: previously merged steps are still intact — the merge did not overwrite or drop earlier work in overlapping files.
+4. Coherent with {{planPath}} "## Current Step": the parent now satisfies the step's scope without partial or duplicated state.
 
 Respond with a merge audit containing:
 1. Parent state after merge (brief)
@@ -16,5 +19,5 @@ MERGE: FIX
 MERGE: ROLLBACK_RANK
 
 Use MERGE: PASS only when the parent is healthy and the child may be removed.
-Use MERGE: FIX when the cook must repair (child may still exist for fix-on-child).
-Use MERGE: ROLLBACK_RANK when this rank/step should be rolled back and replanned.
+Use MERGE: FIX when the cook must repair (fix happens on the retained child; your notes are handed verbatim to the cook — name each defect and the file it lives in).
+Use MERGE: ROLLBACK_RANK only when this rank must be rolled back and replanned — never for fixable defects.

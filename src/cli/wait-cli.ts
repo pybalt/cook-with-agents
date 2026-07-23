@@ -3,7 +3,7 @@ import {
   loadSessionById,
   resolveDishId,
 } from "../kitchen/state.js";
-import { readServiceSummary } from "../kitchen/service-summary.js";
+import { ensureServiceSummaryForTerminalDish } from "../kitchen/service-summary.js";
 
 const POLL_INTERVAL_MS = 250;
 
@@ -42,7 +42,7 @@ export async function runWaitCommand(config: GrillRunOptions): Promise<number> {
     session = refreshed;
   }
 
-  const summary = readServiceSummary(config, dishId);
+  const summary = ensureServiceSummaryForTerminalDish(config, session);
   if (summary) {
     process.stdout.write(summary.endsWith("\n") ? summary : `${summary}\n`);
   } else {

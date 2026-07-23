@@ -5,6 +5,7 @@ import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   buildServiceSummaryContent,
   buildServiceSummaryInput,
+  ensureServiceSummaryForTerminalDish,
   finalizeDishTerminalState,
   readServiceSummary,
   serviceSummaryHarnessPath,
@@ -144,6 +145,21 @@ function runServiceSummarySelfcheck(): void {
     const readBack = readServiceSummary(config, dishId);
     assert(readBack !== null && readBack.includes("Phase: failed"), "failed summary should be readable");
     assert(readBack !== null && readBack.includes("## What changed"), "written summary should include what changed section");
+
+    rmSync(firstPath, { force: true });
+    delete session.serviceSummaryPath;
+    session.phase = "done";
+    saveSession(config, session);
+    const backfilled = ensureServiceSummaryForTerminalDish(config, session);
+    assert(backfilled !== null && backfilled.includes("Phase: done"), "ensure should backfill missing terminal summary");
+    assert(existsSync(firstPath), "ensure should write SUMMARY.md on disk");
+    const backfilledSession = JSON.parse(
+      readFileSync(pathFor(config, dishId, "session.json"), "utf8"),
+    ) as SessionState;
+    assert(
+      backfilledSession.serviceSummaryPath === serviceSummaryHarnessPath(config, dishId),
+      "ensure should persist serviceSummaryPath when backfilling",
+    );
   } finally {
     const harnessPath = resolve(cwd, config.kitchenDir);
     if (existsSync(harnessPath)) {

@@ -14,6 +14,7 @@ Plating pipeline ({{platingCourseCount}} course(s), fail-fast — run in this ch
 Rules:
 - Fix every merge-audit issue without expanding beyond the current step
 - Preserve existing parent-baseline behavior already merged into the parent worktree; port only the residual delta for this step onto that baseline — do not drop unrelated prior steps
+- If the audit reports a stale baseline or merge conflicts, rebase or port your work onto the current parent branch tip so your branch merges cleanly
 - Match existing project conventions; no comments in code
 - Run `npm run typecheck` or the listed plating courses in this worktree when useful
 - Before finishing, stage and commit all changes (`git add -A` then `git commit -m "..."`). The harness merges your branch, not uncommitted files

@@ -459,20 +459,27 @@ function runCliArgsSelfcheck(): void {
   }
   assert(cliInvalidThrew, "invalid CLI maxParallelSteps should throw");
 
-  for (const command of ["wait", "integrate"] as const) {
-    const result = spawnSync(process.execPath, [resolve(process.cwd(), "dist/cli.js"), command], {
-      encoding: "utf8",
-    });
-    assert(result.status === 1, `cook ${command} should exit 1 without CURRENT dish`);
-    const output = `${result.stderr ?? ""}${result.stdout ?? ""}`;
-    assert(
-      !output.includes(`cook ${command} is not implemented yet`),
-      `cook ${command} must not print not-implemented stub`,
-    );
-    assert(
-      output.includes("No dish id") || output.includes("CURRENT"),
-      `cook ${command} should report missing dish resolution`,
-    );
+  const emptyCwd = mkdtempSync(join(tmpdir(), "cli-args-wait-integrate-"));
+  try {
+    for (const command of ["wait", "integrate"] as const) {
+      const result = spawnSync(
+        process.execPath,
+        [resolve(process.cwd(), "dist/cli.js"), command, "--cwd", emptyCwd],
+        { encoding: "utf8" },
+      );
+      assert(result.status === 1, `cook ${command} should exit 1 without CURRENT dish`);
+      const output = `${result.stderr ?? ""}${result.stdout ?? ""}`;
+      assert(
+        !output.includes(`cook ${command} is not implemented yet`),
+        `cook ${command} must not print not-implemented stub`,
+      );
+      assert(
+        output.includes("No dish id") || output.includes("CURRENT"),
+        `cook ${command} should report missing dish resolution`,
+      );
+    }
+  } finally {
+    rmSync(emptyCwd, { recursive: true, force: true });
   }
 }
 

@@ -241,6 +241,21 @@ export function finalizeDishTerminalState(config: GrillConfig, session: SessionS
   log(config, session, `service summary written to ${session.serviceSummaryPath}`);
 }
 
+export function ensureServiceSummaryForTerminalDish(
+  config: GrillConfig,
+  session: SessionState,
+): string | null {
+  if (session.phase !== "done" && session.phase !== "failed") {
+    return null;
+  }
+  const existing = readServiceSummary(config, session.sessionId);
+  if (existing !== null) {
+    return existing;
+  }
+  finalizeDishTerminalState(config, session);
+  return readServiceSummary(config, session.sessionId);
+}
+
 export function normalizeSourceCheckoutPath(session: SessionState): string | null {
   const raw = session.sourceCheckoutPath?.trim();
   return raw ? resolve(raw) : null;

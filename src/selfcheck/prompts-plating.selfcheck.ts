@@ -76,12 +76,27 @@ function runPromptsPlatingSelfcheck(): void {
     "child merge-audit prompt must be review-only",
   );
   assert(
+    chefMergeAuditChildPrompt.includes("{{childWorktreePath}}") &&
+      chefMergeAuditChildPrompt.includes("{{childBranch}}") &&
+      chefMergeAuditChildPrompt.includes("{{parentBranch}}"),
+    "child merge-audit prompt must receive child worktree path and branch names",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("committed tip"),
+    "child merge-audit prompt must explain that only the committed branch tip merges",
+  );
+  assert(
     chefMergeAuditParentPrompt.includes("MERGE: ROLLBACK_RANK"),
     "parent merge-audit prompt must define rollback verdict",
   );
   assert(
     chefMergeAuditParentPrompt.includes("{{stepId}}"),
     "parent merge-audit prompt must include step id",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("{{parentWorktreePath}}") &&
+      chefMergeAuditParentPrompt.includes("{{parentBranch}}"),
+    "parent merge-audit prompt must receive parent worktree path and branch",
   );
   assert(
     !chefReviewPrompt.includes("{{testExitCode}}"),
@@ -107,6 +122,32 @@ function runPromptsPlatingSelfcheck(): void {
   assert(
     chefPlanPrompt.includes("short real description"),
     "chef-plan must require funny name plus real description",
+  );
+  assert(
+    chefPlanPrompt.includes("(id: <stable-kebab-id>)") &&
+      chefPlanPrompt.includes("depends_on:"),
+    "chef-plan must require stable step ids and explicit depends_on",
+  );
+  assert(
+    chefPlanPrompt.includes("Maximize width") || chefPlanPrompt.includes("maximize parallelism"),
+    "chef-plan must instruct maximizing parallel steps",
+  );
+  assert(
+    chefPlanPrompt.includes("must not write the same files"),
+    "chef-plan must require file-scope isolation between parallel steps",
+  );
+
+  assert(
+    cookImplementPrompt.includes("child worktree"),
+    "cook-implement must state the child worktree context",
+  );
+  assert(
+    cookImplementPrompt.includes("git add -A"),
+    "cook-implement must instruct committing before finishing",
+  );
+  assert(
+    cookFixPrompt.includes("git add -A"),
+    "cook-fix must instruct committing before finishing",
   );
 
   assert(
