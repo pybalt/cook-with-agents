@@ -4,7 +4,7 @@ import {
   runGitBestEffort,
   type GitRunner,
 } from "./worktrees/index.js";
-import type { GrillConfig, SessionState } from "../types/types.js";
+import type { SessionState } from "../types/types.js";
 import { normalizeSourceCheckoutPath } from "./service-summary.js";
 
 export interface IntegrateSuccess {
@@ -72,7 +72,6 @@ function parsePorcelainPaths(stdout: string): string[] {
 }
 
 export function integrateParentIntoSourceCheckout(
-  config: GrillConfig,
   session: SessionState,
   git: GitRunner = createProcessGitRunner(),
 ): IntegrateResult {

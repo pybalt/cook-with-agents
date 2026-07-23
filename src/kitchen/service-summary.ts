@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { parsePlanDag } from "../dag/index.js";
 import {
@@ -53,6 +53,17 @@ function describePlatingOutcome(input: ServiceSummaryInput): string {
   return "no plating outcome recorded";
 }
 
+function completedStepsFromMergedRank(session: SessionState): string[] {
+  if (session.mergedRankStepIds && session.mergedRankStepIds.length > 0) {
+    return session.mergedRankStepIds.map((stepId) => `- ${stepId}`);
+  }
+  return ["(no completed plan steps recorded)"];
+}
+
+function completedStepsFromPlanParseFailure(session: SessionState): string[] {
+  return completedStepsFromMergedRank(session);
+}
+
 function listCompletedPlanStepLines(config: GrillConfig, session: SessionState): string[] {
   const planPath = pathFor(config, session.sessionId, "PLAN.md");
   if (existsSync(planPath)) {
@@ -62,14 +73,11 @@ function listCompletedPlanStepLines(config: GrillConfig, session: SessionState):
         return completed.map((step) => `- Step ${step.index}: ${step.title} (id: ${step.id})`);
       }
     } catch {
+      return completedStepsFromPlanParseFailure(session);
     }
   }
 
-  if (session.mergedRankStepIds && session.mergedRankStepIds.length > 0) {
-    return session.mergedRankStepIds.map((stepId) => `- ${stepId}`);
-  }
-
-  return ["(no completed plan steps recorded)"];
+  return completedStepsFromMergedRank(session);
 }
 
 function listParentDiffLines(
@@ -134,7 +142,15 @@ function writeFileAtomic(absolutePath: string, content: string): void {
   mkdirSync(directory, { recursive: true });
   const tempPath = `${absolutePath}.${process.pid}.tmp`;
   writeFileSync(tempPath, content);
-  renameSync(tempPath, absolutePath);
+  try {
+    renameSync(tempPath, absolutePath);
+  } catch (renameError) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+    }
+    throw renameError;
+  }
 }
 
 export function buildServiceSummaryContent(input: ServiceSummaryInput): string {

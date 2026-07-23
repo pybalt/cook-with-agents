@@ -1,41 +1,47 @@
 ---
 name: cook-with-agents
 description: >-
-  Operate and develop the cook-with-agents CLI harness (pluggable chef/cook agent loop).
-  Shipped provider is cursor (Cursor SDK). Use when the user wants to cook a spec, launch
-  a chef/cook session, resume or force-restart a dish, dry-run a plan, review a repo
-  without implementing, run plating tests, use git worktrees with cook, monitor a running
-  kitchen, debug kitchen.lock or session issues, configure providers, or set chef/cook
-  models and testCommands.
+  Operate and develop the cook-with-agents CLI harness (parallel DAG kitchen with parent/child
+  worktrees, chef/cook/taster agents, merge audits, recovery-by-replan, and Course plating).
+  Shipped provider is cursor (Cursor SDK). Use when the user wants to cook a spec, launch a
+  chef/cook session, resume or force-restart a dish, dry-run a plan, wait for completion,
+  integrate a finished dish, monitor transport recovery, configure plating courses, or debug
+  kitchen.lock / session / worktree issues.
 ---
 
 # Cook with Agents
 
-Local CLI that orchestrates **chef** (plan + review) and **cook** (implement + fix) through a **pluggable agent provider**, with automated **plating** (test pipeline) between review cycles.
+Local CLI that orchestrates a **parallel DAG kitchen**: a **chef** plans an explicit Step DAG and audits merges, **cooks** implement Steps in isolated **child worktrees**, and **plating Courses** run on the **parent worktree** after each rank merges. Ordinary failures enter **recovery-by-replan** (Dish stays alive); transport disconnects retry with bounded backoff.
 
 **Shipped provider:** `cursor` (default) — requires `CURSOR_API_KEY`. The loop and CLI are provider-agnostic; `@cursor/sdk` imports live only under `src/providers/cursor/` (enforced by `provider-contract.selfcheck.ts`).
 
 ```
-plan (chef) → implement (cook) → plate (tests) → review (chef)
-  → PASS: next Step | FAIL: fix (cook) → plate → review
-  → DONE: all Steps complete
+open Dish → parent worktree under .kitchen/dishes/<id>/trees/
+chef plans DAG in PLAN.md (## Ready Steps = current rank)
+for each rank (up to maxParallelSteps):
+  child worktree per Step → cook implements → merge audit (child) → merge to parent → delete child
+  merge audit (parent) → plate Courses on parent → review (chef)
+  PASS: next rank | FAIL: recovery → chef replans → relaunch
+DONE → SUMMARY.md; integrate is explicit (cook integrate)
 ```
 
-Session artifacts live in the target repo: `.kitchen/dishes/<id>/{SPEC,PLAN,REVIEW}.md`, `session.json`, `run.log`.
+Session artifacts live under the **source checkout** kitchen: `.kitchen/dishes/<id>/` with `SPEC.md`, `PLAN.md`, `REVIEW.md`, `session.json`, `run.log`, `SUMMARY.md`, and `trees/parent` + `trees/step-<id>`.
+
+Cooking never runs in the user's original checkout — only in Dish worktrees under that kitchen.
 
 ## Agent workflow (follow this)
 
 1. Launch cook via terminal (`node dist/cli.js` or `npm run cook --`) — never hand-simulate the loop
 2. Pick the mode from the table below; use `--dry-run` whenever the user says review/plan only
 3. Long or multi-line specs: write them to a `.md` file first, then pass via shell substitution (see "Launching")
-4. Launch in background and monitor via the run output or `cook status`; report the dish id and PLAN path to the user
+4. Launch in background; monitor via `cook status`, `cook wait`, or tail `run.log`; report dish id and PLAN path
 5. Never commit `CURSOR_API_KEY`, `cook.config.json`, or `.kitchen/`
 
 ## Prerequisites
 
 - Built CLI: `npm run build` → `dist/cli.js` (dev alternative: `npm run cook --`)
-- `CURSOR_API_KEY` in environment — required for agent runs with the default `cursor` provider (including `--dry-run`); **not** needed for `dishes` / `status` / `--help`
-- Target repo via `--cwd` (defaults to process cwd)
+- `CURSOR_API_KEY` in environment — required for agent runs with the default `cursor` provider (including `--dry-run`); **not** needed for `dishes` / `status` / `wait` / `integrate` / `--help`
+- **Source checkout** via `--cwd` (defaults to process cwd) — the harness records this path and creates the parent worktree under that repo's `.kitchen/dishes/<id>/trees/`
 
 ## Choosing a mode
 
@@ -43,9 +49,11 @@ Session artifacts live in the target repo: `.kitchen/dishes/<id>/{SPEC,PLAN,REVI
 |-------------|---------|
 | Full feature / refactor | `cook "<spec>" --cwd <repo> --test <cmd>` |
 | Scope or plan only, no code changes | `cook "<spec>" --dry-run --cwd <repo>` |
-| Architecture review, no implementation | `--dry-run` + spec telling chef to write the review into PLAN.md and end with a "review complete" Current Step |
+| Architecture review, no implementation | `--dry-run` + spec telling chef to write the review into PLAN.md |
 | Continue after crash / interruption | `cook --resume [dishId] --cwd <repo>` |
 | Failed dish, retry the failed step | `cook --resume --force --cwd <repo>` |
+| Block until DONE or hard-stop, print summary | `cook wait [dishId] --cwd <repo>` |
+| Merge finished parent into source checkout | `cook integrate [dishId] --cwd <repo>` |
 | Inspect state | `cook dishes` / `cook status --cwd <repo>` |
 
 There is no `--review-only` flag. Review-without-implement = `--dry-run` with a review-framed spec (the chef writes PLAN.md only; cook never runs).
@@ -77,80 +85,113 @@ Multi-course plating (repeatable `--test`, order preserved, fail-fast):
 node dist/cli.js "Spec" --cwd . --test npm run typecheck --test npm test
 ```
 
+## Parent and child worktrees
+
+When a Dish opens, the harness creates a **parent worktree** from `--cwd` under `.kitchen/dishes/<id>/trees/parent`. Each Step in a rank cooks in its own **child worktree** (e.g. `trees/step-<id>`), merges into the parent after chef **merge audit**, then the child is deleted.
+
+Parallel Steps in the same rank run up to `maxParallelSteps` (default **4**, config + CLI). The scheduler reads the DAG from `PLAN.md` and the `## Ready Steps` section for the current rank.
+
+`kitchen.lock` is scoped to the source checkout (`--cwd`). Stale locks from dead PIDs are reclaimed automatically. Interrupted dishes resume with `cook --resume` without `--force` when policy allows.
+
 ## Providers
 
 - Config key `provider` (default `cursor`). Only `"cursor"` is shipped today.
 - `createAgentProvider(config)` in `src/agents/` — the loop never imports `@cursor/sdk` directly.
+- Each provider implements `classifyProviderError` → recoverable or fatal under `src/providers/<name>/`.
 - Adding a provider: implement `AgentProvider` under `src/providers/<name>/`, register it in the factory, keep SDK imports inside that folder (the selfcheck fails otherwise).
 
 ## Monitoring a run
 
 | Log line | Meaning |
 |----------|---------|
-| `opening the kitchen — dish <id>` | Session started; artifacts under `.kitchen/dishes/<id>/` |
-| `chef says: send it — next course` | Step PASSed, advancing |
-| `sent back to the line — cook is fixing the plate` | Review FAILed, fix cycle |
-| `grease fire on the line — cook yelled BLOCKED` | Cook blocked; dish fails |
-| `service complete — kitchen closed` | DONE, exit 0 |
-| `86'd this dish — kitchen stopped` | Failed (max fix attempts or BLOCKED), exit non-zero |
+| `opening the kitchen — dish <id>` | Session started; parent worktree created |
+| `rank <id> — cooking N step(s)` | Parallel rank started |
+| `child worktree ready for step <id>` | Child created for a Step |
+| `merge audit (child)` / `merge audit (parent)` | Chef auditing before/after rank merge |
+| `chef says: send it — next course` | Review PASS, advancing |
+| `sent back to the line — cook is fixing the plate` | Review FAIL, fix cycle |
+| `recovery — dish stays alive` | Ordinary failure; chef will replan |
+| `transport stall — retrying` | Recoverable provider error; bounded retries |
+| `grease fire on the line — cook yelled BLOCKED` | Cook blocked (may hard-stop per policy) |
+| `service complete — kitchen closed` | DONE, `SUMMARY.md` written, exit 0 |
+| `86'd this dish — kitchen stopped` | Hard-stop (safety cap or unrecoverable BLOCKED) |
+| `service summary written to …` | `SUMMARY.md` path on terminal state |
 
-Live state: `cook status --cwd <repo>` (phase, sliceIndex, paths) or tail `.kitchen/dishes/<id>/run.log`.
-
-## Git worktrees
-
-Lock and `.kitchen/` are scoped to `--cwd`, so each worktree is an isolated kitchen:
-
-```cmd
-git worktree add ..\repo-wt -b my-branch
-node dist/cli.js "Spec" --cwd ..\repo-wt --test npm test
-```
-
-Parallel runs on different `--cwd` values never conflict. Same `--cwd` → `kitchen.lock` enforces a single writer (holder pid in the error; stale locks from dead PIDs are reclaimed automatically).
+Live state: `cook status --cwd <repo>` (phase, rank, parent path, summary path, recovery notes) or tail `.kitchen/dishes/<id>/run.log`.
 
 ## Models
 
-`-H/--chef` (default `grok-4.5`) plans and reviews; `-c/--cook` (default `composer-2.5:fast=false`) implements and fixes. Format: `id[:param=value]`.
+`-H/--chef` (default `grok-4.5`) plans, reviews, and merge-audits; `-c/--cook` (default `composer-2.5:fast=false`) implements and fixes. Optional taster model in config (defaults to cook). Format: `id[:param=value]`.
 
-## Plating rules
+## Plating Courses
 
-- Each `--test` / `testCommands` entry is an **argv token list** (tokenized, spawned with `shell: false`)
+Plating runs **only on the parent worktree** after the rank's merges and parent merge audit. Courses are a fail-fast pipeline:
+
+| Kind | Config shape | Behavior |
+|------|--------------|----------|
+| `command` | `{ "kind": "command", "command": "<argv string>" }` | Tokenized argv, `shell: false`, Windows npm shim retry |
+| `taster` | `{ "kind": "taster", "brief": "…", "label": "…" }` | Agent verifies only — must not implement product code |
+
+- CLI `--test` overrides config **command** courses when any `--test` is passed; config **taster** courses are kept
+- Without `--test`, config `platingCourses` applies; legacy `testCommand` / `testCommands` map to command courses
 - No shell syntax: no `&&`, pipes, redirects, or env-var prefixes (`FOO=bar cmd`)
-- Fail-fast: first non-zero exit stops remaining courses
-- Windows: npm/.cmd shims get a `cmd /c` retry in the child spawn — still not a full shell
 
 ## Config file
 
-Optional in target repo (`--cwd`): `cook.config.json` or `.cook.config.json`.
+Optional in source checkout (`--cwd`): `cook.config.json` or `.cook.config.json`.
 
-- Keys: `provider`, `chef`, `cook`, `kitchenDir`, `testCommand`, `testCommands`, `maxIterations`, `maxFixAttemptsPerSlice`, `persistExecutorSession`, `sessionTtlDays`, `maxSessions`
-- Any CLI `--test` overrides config `testCommands` entirely
+- Keys: `provider`, `chef`, `cook`, `taster`, `kitchenDir`, `testCommand`, `testCommands`, `platingCourses`, `maxIterations`, `maxFixAttemptsPerSlice`, `maxParallelSteps` (default **4**), `maxTransportRetries` (default **3**), `persistExecutorSession`, `sessionTtlDays`, `maxSessions`
 - Never store API keys in config — see `cook.config.example.json`
 
 ## Prompt / plan contract
 
-- Chef edits only `PLAN.md` (plan phase); review verdict is the **last line**: `VERDICT: PASS`, `VERDICT: FAIL`, or `VERDICT: DONE`
-- Cook implements only the `## Current Step` section of PLAN.md; a blocked cook starts its summary with `BLOCKED:` → dish fails
-- Prompts enforce the house design standard: SOLID/GRASP/DRY, abstractions at function/class/file/module level, production-grade fault-tolerant design, self-explanatory code without comments — the chef FAILs reviews on violations
-- Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `cook-implement.txt`, `cook-fix.txt` — placeholders and the design standard are contract-checked by `src/selfcheck/prompts-plating.selfcheck.ts`
+### DAG in PLAN.md
+
+- Checklist with stable step ids and dependencies, e.g.  
+  `- [ ] Step 1: … (id: types)`  
+  `- [ ] Step 2: … (id: auth) depends_on: [types]`
+- `## Ready Steps` lists the current rank (replaces sole `## Current Step` as the harness contract)
+- Each cook receives exactly one Step in its child worktree
+
+### Verdicts
+
+- Review (post-plating): last line `VERDICT: PASS` | `VERDICT: FAIL` | `VERDICT: DONE`
+- Merge audit: last line `MERGE: PASS` | `MERGE: FIX` | `MERGE: ROLLBACK_RANK`
+- Cook blocked: summary starts with `BLOCKED:`
+
+### Recovery
+
+Ordinary cook/merge/plate failures → recovery (Dish alive, chef replans, default keep audited merges). Transport failures (`ECONNRESET`, timeouts, etc.) → bounded `maxTransportRetries` with backoff, then recovery — never silent stall.
+
+Prompts enforce the house design standard: SOLID/GRASP/DRY, abstractions at function/class/file/module level, production-grade fault-tolerant design, self-explanatory code without comments — the chef FAILs reviews on violations.
+
+Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `chef-merge-audit-child.txt`, `chef-merge-audit-parent.txt`, `cook-implement.txt`, `cook-fix.txt`, `taster-course.txt` — contract-checked by `src/selfcheck/prompts-plating.selfcheck.ts`.
+
+## Handoff: wait and integrate
+
+- **DONE** writes `SUMMARY.md` (what changed, parent branch/path, plating outcome, integrate command). Parent worktree stays in place.
+- `cook wait [dishId]` blocks until phase is `done` or `failed`, prints `SUMMARY.md`, exit 0 on DONE
+- `cook integrate [dishId]` merges the parent branch into the original source checkout; conflicts surfaced clearly; not automatic on DONE
 
 ## Resume phases
 
 | Saved phase | `--resume` behavior |
 |-------------|---------------------|
-| plan / implement | re-plan + implement current step |
-| test / review / fix | continue plating loop, no re-implement |
-| done | print completion, exit 0 |
+| plan / implement / rank | restore rank/worktree state, continue current Step(s) |
+| merge-audit / test / review / fix / recovery | continue from saved phase without re-implementing completed work |
+| done | print completion + summary path, exit 0 |
 | failed | print reason, exit non-zero unless `--force` |
+
+Interrupted dishes (dead lock-holder PID, transport exhaustion) reclaim stale `kitchen.lock` and resume without `--force` when safe.
 
 ## Writing good specs
 
-Cook with Agents is built for **detailed, expanded specs implemented end to end** — one big, exhaustive prompt, not a trimmed-down ticket. Do not carve things "out of scope" to keep the spec small; if it belongs to the feature, spell it out.
+Cook with Agents is built for **detailed, expanded specs implemented end to end** — one big, exhaustive prompt, not a trimmed-down ticket.
 
-- **Recommended flow**: run a grill session first (skill `grill-with-me` or `grill-with-docs`) to expand the idea into an exhaustive, unambiguous spec — then pass the entire output as the cook spec (via spec file)
-- Cover everything: behavior, edge cases, error handling, file/module placement, naming, tests — the chef plans from what is written, not from what you meant
-- Ask for Steps with objective acceptance criteria; cite the real plating commands the pipeline runs
-- For refactors: incremental steps with green typecheck at every step
-- For review-only dry-runs: instruct the chef to write the review sections into PLAN.md and leave no open implementation steps
+- **Recommended flow**: run a grill session first (skill `grill-with-me` or `grill-with-docs`) to expand the idea into an exhaustive spec — then pass the entire output as the cook spec
+- Cover behavior, edge cases, error handling, file/module placement, naming, tests — the chef plans a DAG from what is written
+- Ask for Steps with objective acceptance criteria and stable ids; cite real plating commands
+- For refactors: incremental steps with green typecheck at every step; maximize parallel Steps when files do not collide
 
 ## Smoke verification (after harness changes)
 
@@ -170,10 +211,11 @@ All must exit 0 (`--dry-run` needs `CURSOR_API_KEY`; it prints the PLAN path).
 | Symptom | Cause | Action |
 |---------|-------|--------|
 | `CURSOR_API_KEY is required` | Key not in env | Export/set it before agent runs |
-| `kitchen already has a service in progress (pid N)` | Another live cook on same `--cwd` | Wait, kill pid N if stale, or use a different `--cwd`/worktree |
-| `Agent … already has active run` on resume | Stale executor agent in session.json | `--resume --force`, or delete `executorAgentId` from `session.json` |
+| `kitchen already has a service in progress (pid N)` | Another live cook on same `--cwd` | Wait, kill pid N if stale |
+| `Agent … already has active run` on resume | Stale executor agent in session.json | `--resume --force`, or clear `executorAgentId` |
+| Run.log frozen, phase stuck | Transport disconnect / crash | `cook --resume`; check `recoveryNotes` in status |
 | Plating ENOENT on Windows | npm shim not directly spawnable | Automatic `cmd /c` retry; keep commands argv-safe |
-| Rename/delete of repo folder blocked | Hung node/bash from an old run | Find via `wmic`/`Get-CimInstance` matching the repo path; kill, retry |
+| Integrate conflict | Diverged source checkout | Resolve conflicts manually; parent worktree left intact |
 
 ## Source layout
 
@@ -182,13 +224,15 @@ src/
   agents/           provider interfaces + createAgentProvider()
   providers/
     cursor/         shipped Cursor SDK adapter (only place for @cursor/sdk)
-  cli/              entry + dishes/status subcommands
+  cli/              entry + dishes/status/wait/integrate
   config/           args, loadConfig, help text
-  kitchen/          state, lock, secrets, session paths
-  loop/             phase machine, resume, signal shutdown
-  plating/          test pipeline, spawn, child process
+  dag/              PLAN.md DAG parse + rank scheduler
+  kitchen/          state, lock, worktrees, integrate, service summary
+  loop/             rank-aware phase machine, transport retry, resume
+  plating/          Course interface, CommandCourse, TasterCourse, pipeline
   prompts/          template load + fill + plating vars
   selfcheck/        contract tests wired into npm run typecheck
   types/
-prompts/            chef/cook prompt templates (repo root)
+prompts/            chef/cook/taster prompt templates (repo root)
+docs/adr/           architectural decision records
 ```

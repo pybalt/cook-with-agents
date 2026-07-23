@@ -21,7 +21,7 @@ export function runIntegrateCommand(config: GrillRunOptions): number {
     return 1;
   }
 
-  const result = integrateParentIntoSourceCheckout(config, session);
+  const result = integrateParentIntoSourceCheckout(session);
   if (result.status === "success") {
     console.log(`Integrated parent branch into source checkout for dish ${dishId}`);
     return 0;

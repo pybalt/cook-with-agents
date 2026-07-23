@@ -2,8 +2,9 @@
   "_comments": {
     "testCommand": "Single plating command (backward compatible). Argv command string: tokenized without a shell, then spawned with shell: false. Not a full shell — no &&, pipes, redirects, or env prefixes. Same rules as --test.",
     "testCommands": "Ordered plating pipeline. When non-empty, overrides testCommand. Same argv rules as --test. On Windows, npm/.cmd shims may use cmd /c recovery (still not a shell language).",
+    "platingCourses": "Ordered plating pipeline on the parent worktree after rank merge. Each entry is { kind: \"command\", command: \"<argv string>\" } or { kind: \"taster\", brief: \"<verify-only brief>\", label: \"<optional log label>\" }. When platingCourses is absent, testCommand / testCommands map to command courses. CLI --test overrides command entries only and keeps config taster entries.",
     "provider": "Agent backend (default: cursor). Only \"cursor\" is available today.",
-    "configKeys": "chef, cook, provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
+    "configKeys": "chef, cook, taster (optional; defaults to cook), provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, platingCourses, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
   },
   "provider": "cursor",
   "chef": {
@@ -18,6 +19,11 @@
   "testCommands": [
     "npm run typecheck",
     "npm test"
+  ],
+  "platingCourses": [
+    { "kind": "command", "command": "npm run typecheck" },
+    { "kind": "command", "command": "npm test" },
+    { "kind": "taster", "brief": "Verify the primary user flow works end-to-end without changing product code", "label": "smoke taster" }
   ],
   "maxIterations": 30,
   "maxFixAttemptsPerSlice": 5,

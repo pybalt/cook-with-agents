@@ -179,7 +179,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     };
     writeSession(integrateConfig, doneSession);
 
-    const clean = integrateParentIntoSourceCheckout(integrateConfig, doneSession, git);
+    const clean = integrateParentIntoSourceCheckout(doneSession, git);
     assert(clean.status === "success", "clean integrate should succeed");
     assert(
       existsSync(join(sourceCheckout, "feature.txt")),
@@ -228,7 +228,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     };
     writeSession(dirtyConfig, dirtySession);
 
-    const dirty = integrateParentIntoSourceCheckout(dirtyConfig, dirtySession, git);
+    const dirty = integrateParentIntoSourceCheckout(dirtySession, git);
     assert(dirty.status === "error", "dirty integrate should be refused");
     if (dirty.status === "error") {
       assert(
@@ -268,7 +268,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     };
     writeSession(untrackedConfig, untrackedSession);
 
-    const untracked = integrateParentIntoSourceCheckout(untrackedConfig, untrackedSession, git);
+    const untracked = integrateParentIntoSourceCheckout(untrackedSession, git);
     assert(untracked.status === "error", "integrate should refuse untracked porcelain");
     if (untracked.status === "error") {
       assert(
@@ -291,7 +291,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
     writeSession(missingSourceConfig, missingSession);
-    const missingSource = integrateParentIntoSourceCheckout(missingSourceConfig, missingSession, git);
+    const missingSource = integrateParentIntoSourceCheckout(missingSession, git);
     assert(missingSource.status === "error", "integrate without sourceCheckoutPath should error");
     if (missingSource.status === "error") {
       assert(
@@ -335,7 +335,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     };
     writeSession(conflictConfig, conflictSession);
 
-    const conflict = integrateParentIntoSourceCheckout(conflictConfig, conflictSession, git);
+    const conflict = integrateParentIntoSourceCheckout(conflictSession, git);
     assert(conflict.status === "conflict", "conflicting integrate should report conflict");
     if (conflict.status === "conflict") {
       assert(conflict.conflictPaths.includes("shared.txt"), "conflict paths should include shared.txt");
