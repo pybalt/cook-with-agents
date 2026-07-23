@@ -13,6 +13,7 @@ interface FileConfig {
   maxIterations?: number;
   maxFixAttemptsPerSlice?: number;
   maxParallelSteps?: number;
+  maxTransportRetries?: number;
   persistExecutorSession?: boolean;
   sessionTtlDays?: number;
   maxSessions?: number;
@@ -26,6 +27,17 @@ function parseMaxParallelSteps(value: unknown, source: string): number {
   }
   if (value < 1) {
     throw new Error(`${source} maxParallelSteps must be an integer >= 1`);
+  }
+  return value;
+}
+
+function parseMaxTransportRetries(value: unknown, source: string): number {
+  if (value === undefined) return 3;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxTransportRetries must be an integer >= 0`);
+  }
+  if (value < 0) {
+    throw new Error(`${source} maxTransportRetries must be an integer >= 0`);
   }
   return value;
 }
@@ -342,6 +354,10 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     parsed.maxParallelSteps ?? fileConfig.maxParallelSteps,
     parsed.maxParallelSteps !== undefined ? "--max-parallel-steps" : "config",
   );
+  const resolvedMaxTransportRetries = parseMaxTransportRetries(
+    fileConfig.maxTransportRetries,
+    "config",
+  );
 
   return {
     command: "run",
@@ -355,6 +371,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     maxFixAttemptsPerSlice:
       fileConfig.maxFixAttemptsPerSlice ?? 5,
     maxParallelSteps: resolvedMaxParallelSteps,
+    maxTransportRetries: resolvedMaxTransportRetries,
     persistExecutorSession: fileConfig.persistExecutorSession ?? true,
     sessionTtlDays: fileConfig.sessionTtlDays ?? 15,
     maxSessions: fileConfig.maxSessions ?? 20,
@@ -383,6 +400,7 @@ function defaultConfig(cwd: string): GrillConfig {
     maxIterations: 30,
     maxFixAttemptsPerSlice: 5,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 20,

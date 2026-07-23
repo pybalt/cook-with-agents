@@ -1,6 +1,6 @@
 import type { Phase, SessionState, Verdict } from "../types/types.js";
 
-export type LoopEntry = "new-slice" | "test-cycle";
+export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child";
 
 export type ResumeAction =
   | { type: "exit"; exitCode: 0; message: string }
@@ -12,10 +12,12 @@ export interface ResumeInput {
   lastVerdict?: Verdict;
   force: boolean;
   failureMessage: string;
+  currentRankId?: string;
+  childWorktreePaths?: Record<string, string>;
 }
 
 export function resolveResumeAction(input: ResumeInput): ResumeAction {
-  const { phase, force, failureMessage } = input;
+  const { phase, force, failureMessage, currentRankId, childWorktreePaths } = input;
 
   if (phase === "done") {
     return {
@@ -32,7 +34,18 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
     return { type: "run", entry: "new-slice" };
   }
 
-  if (phase === "test" || phase === "review" || phase === "fix") {
+  if (phase === "recovery") {
+    return { type: "run", entry: "new-slice" };
+  }
+
+  if (phase === "fix") {
+    if (currentRankId && childWorktreePaths?.[currentRankId]) {
+      return { type: "run", entry: "fix-on-child" };
+    }
+    return { type: "run", entry: "test-cycle" };
+  }
+
+  if (phase === "test" || phase === "review") {
     return { type: "run", entry: "test-cycle" };
   }
 

@@ -3,7 +3,7 @@
     "testCommand": "Single plating command (backward compatible). Argv command string: tokenized without a shell, then spawned with shell: false. Not a full shell — no &&, pipes, redirects, or env prefixes. Same rules as --test.",
     "testCommands": "Ordered plating pipeline. When non-empty, overrides testCommand. Same argv rules as --test. On Windows, npm/.cmd shims may use cmd /c recovery (still not a shell language).",
     "provider": "Agent backend (default: cursor). Only \"cursor\" is available today.",
-    "configKeys": "chef, cook, provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
+    "configKeys": "chef, cook, provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
   },
   "provider": "cursor",
   "chef": {
@@ -22,6 +22,7 @@
   "maxIterations": 30,
   "maxFixAttemptsPerSlice": 5,
   "maxParallelSteps": 4,
+  "maxTransportRetries": 3,
   "persistExecutorSession": true,
   "sessionTtlDays": 15,
   "maxSessions": 20

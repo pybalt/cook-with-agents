@@ -3,6 +3,8 @@ import {
   buildPlatingReviewVars,
   chefPlanPrompt,
   chefReviewPrompt,
+  chefMergeAuditChildPrompt,
+  chefMergeAuditParentPrompt,
   cookFixPrompt,
   cookImplementPrompt,
   fill,
@@ -27,6 +29,7 @@ function makeConfig(testCommands: string[]): GrillConfig {
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 10,
@@ -62,6 +65,22 @@ function runPromptsPlatingSelfcheck(): void {
   assert(
     !chefReviewPrompt.includes("{{testCommand}}"),
     "chef-review must not rely on lone testCommand placeholder",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("MERGE: PASS"),
+    "child merge-audit prompt must define MERGE verdict tokens",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("Review only"),
+    "child merge-audit prompt must be review-only",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("MERGE: ROLLBACK_RANK"),
+    "parent merge-audit prompt must define rollback verdict",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("{{stepId}}"),
+    "parent merge-audit prompt must include step id",
   );
   assert(
     !chefReviewPrompt.includes("{{testExitCode}}"),

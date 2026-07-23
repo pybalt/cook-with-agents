@@ -10,6 +10,7 @@ import {
   mergeChildIntoParent,
   removeChildWorktree,
   runGitOrThrow,
+  commitChildWorktreeIfDirty,
   type GitRunner,
 } from "../kitchen/worktrees/index.js";
 import {
@@ -35,10 +36,12 @@ import {
   type RankWidth1Deps,
 } from "../loop/rank-width1.js";
 import type { CookPort } from "../loop/loop-ports.js";
+import { handleWidth1CookOutcome } from "../loop/width1-cook-outcome.js";
+import { WorktreeMergeConflictError } from "../kitchen/worktrees/index.js";
 import { selectReadyRank } from "../dag/index.js";
 import { parsePlanDag } from "../dag/index.js";
 
-function assert(condition: boolean, message: string): void {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(`loop-width1 selfcheck failed: ${message}`);
   }
@@ -65,6 +68,7 @@ function makeConfig(cwd: string, kitchenDir: string): GrillConfig {
     maxIterations: 5,
     maxFixAttemptsPerSlice: 3,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: false,
     sessionTtlDays: 15,
     maxSessions: 10,
@@ -106,9 +110,9 @@ function runLoopSdkImportBoundary(): void {
   }
 }
 
-function runMergeAuditStubSelfcheck(): void {
-  const child = stubChildMergeAudit("alpha");
-  const parent = stubParentMergeAudit("alpha");
+async function runMergeAuditStubSelfcheck(): Promise<void> {
+  const child = await stubChildMergeAudit("alpha");
+  const parent = await stubParentMergeAudit("alpha");
   assert(parseMergeVerdict(child.output) === "PASS", "child stub should parse MERGE: PASS");
   assert(parseMergeVerdict(parent.output) === "PASS", "parent stub should parse MERGE: PASS");
 }
@@ -190,7 +194,6 @@ async function runParentAndChildFlowSelfcheck(): Promise<void> {
     assert(existsSync(parentPath), "parent worktree path should exist on disk");
     assert(session.parentWorktreePath === parentPath, "session should persist parentWorktreePath");
 
-    const parentConfig = { ...config, cwd: parentPath };
     const createCook = (cwd: string): CookPort => {
       childCookCwd = cwd;
       return {
@@ -204,25 +207,28 @@ async function runParentAndChildFlowSelfcheck(): Promise<void> {
 
     const outcome = await runWidth1ImplementRank(
       sourceCheckout,
-      parentConfig,
+      config,
       session,
       createCook,
       "implement alpha",
       deps,
     );
 
-    assert(outcome.type === "implemented", `expected implemented, got ${outcome.type}`);
+    if (outcome.type !== "implemented") {
+      throw new Error(`expected implemented, got ${outcome.type}`);
+    }
     assert(outcome.stepId === "alpha", "implemented step should be alpha");
-    assert(childCookCwd !== null, "child cook cwd should be set");
+    if (childCookCwd === null) {
+      throw new Error("child cook cwd should be set");
+    }
     assert(childCookCwd !== parentPath, "child cook cwd must not be parent path");
     assert(
-      childCookCwd!.includes(`${sep}step-alpha`) || childCookCwd!.includes("/step-alpha"),
+      childCookCwd.includes(`${sep}step-alpha`) || childCookCwd.includes("/step-alpha"),
       "child cook cwd should be child worktree path",
     );
     assert(removeChildCalled, "removeChildWorktree should be invoked after successful merge");
     assert(removedStepIds.includes("alpha"), "alpha child should be removed");
     assert(session.childWorktreePaths?.alpha === undefined, "alpha child path should be cleared");
-    assert(parentConfig.cwd === parentPath, "plating config cwd should remain parent");
   });
 }
 
@@ -238,21 +244,146 @@ async function runMergeChainSelfcheck(): Promise<void> {
     };
 
     const parentPath = openDishParentWorktree(sourceCheckout, config, session, deps);
-    const parentConfig = { ...config, cwd: parentPath };
-    const ctx = buildWorktreeContext(sourceCheckout, parentConfig, session);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
     const child = ensureChildWorktree(ctx, "alpha", git);
     recordChildForSession(session, child);
-    saveSession(parentConfig, session);
+    saveSession(config, session);
 
-    const mergeOutcome = runWidth1MergeChain(
+    const mergeOutcome = await runWidth1MergeChain(
       sourceCheckout,
-      parentConfig,
+      config,
       session,
       "alpha",
       deps,
     );
     assert(mergeOutcome.type === "merged", `merge chain should succeed, got ${mergeOutcome.type}`);
     assert(session.childWorktreePaths?.alpha === undefined, "child path cleared after merge chain");
+  });
+}
+
+async function runMergeConflictRecoverySelfcheck(): Promise<void> {
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankWidth1Deps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => {
+          const parentPath = session.parentWorktreePath ?? "";
+          throw new WorktreeMergeConflictError(stepId, parentPath, `child-${stepId}`);
+        },
+        removeChildWorktree: () => {},
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const createCook = (): CookPort => ({
+      async send() {
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const outcome = await runWidth1ImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      "implement alpha",
+      deps,
+    );
+
+    assert(outcome.type === "merge-conflict", `expected merge-conflict, got ${outcome.type}`);
+    assert((session.recoveryNotes?.length ?? 0) > 0, "recovery notes should be set on merge conflict");
+    assert(session.childWorktreePaths?.alpha !== undefined, "child path should be retained on merge conflict");
+    handleWidth1CookOutcome(config, session, outcome, "implement");
+    assert(session.phase === "recovery", "merge conflict should move dish to recovery phase");
+  });
+}
+
+async function runChildAuditFixRoutingSelfcheck(): Promise<void> {
+  await withTempGitRepo(async ({ sourceCheckout, config, session }) => {
+    const outcome = { type: "audit-fix" as const, stepId: "alpha", scope: "child" as const };
+    const handle = handleWidth1CookOutcome(config, session, outcome, "implement");
+    assert(handle === "fix-on-child", "child audit-fix should request fix-on-child");
+    assert(session.phase === "fix", "child audit-fix should set phase fix");
+    assert(session.currentRankId === undefined || session.phase === "fix", "phase fix retained");
+  });
+}
+
+async function runParentAuditFixRoutingSelfcheck(): Promise<void> {
+  await withTempGitRepo(async ({ sourceCheckout, config, session }) => {
+    const outcome = { type: "audit-fix" as const, stepId: "alpha", scope: "parent" as const };
+    const handle = handleWidth1CookOutcome(config, session, outcome, "fix");
+    assert(handle === "stop", "parent audit-fix should stop loop for recovery");
+    assert(session.phase === "recovery", "parent audit-fix should set phase recovery");
+  });
+}
+
+async function runMergeAuditRollbackSelfcheck(): Promise<void> {
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankWidth1Deps = {
+      mergeAudit: {
+        runChildMergeAudit: async () => ({
+          verdict: "ROLLBACK_RANK",
+          output: "MERGE: ROLLBACK_RANK",
+          parsed: true,
+          scope: "child",
+        }),
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    session.currentRankId = "alpha";
+    saveSession(config, session);
+
+    const mergeOutcome = await runWidth1MergeChain(sourceCheckout, config, session, "alpha", deps);
+    assert(mergeOutcome.type === "audit-rollback", "rollback verdict should yield audit-rollback");
+    const handle = handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-rollback", stepId: "alpha", scope: "child" },
+      "implement",
+    );
+    assert(handle === "stop", "rollback should stop for recovery");
+    assert(session.phase === "recovery", "rollback should set recovery phase");
+  });
+}
+
+async function runChildCommitBeforeMergeSelfcheck(): Promise<void> {
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankWidth1Deps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const parent = ensureParentWorktree(ctx, git);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    writeFileSync(join(child.path, "child-change.txt"), "delta\n");
+    commitChildWorktreeIfDirty(child.path, "alpha", git);
+    const parentHead = runGitOrThrow(git, parent.path, ["rev-parse", "HEAD"]).stdout.trim();
+    const childHead = runGitOrThrow(git, child.path, ["rev-parse", "HEAD"]).stdout.trim();
+    assert(childHead !== parentHead, "child commit should exist before merge");
+
+    const mergeOutcome = await runWidth1MergeChain(sourceCheckout, config, session, "alpha", deps);
+    assert(mergeOutcome.type === "merged", "committed child should merge successfully");
   });
 }
 
@@ -267,13 +398,13 @@ async function runDryRunSkipsParentSelfcheck(): Promise<void> {
   const sourceCheckout = mkdtempSync(join(tmpdir(), "loop-width1-dry-"));
   const kitchenDir = ".kitchen-loop-width1-dry";
   const config = makeConfig(sourceCheckout, kitchenDir);
-  let parentEnsureCalls = 0;
+  const parentEnsureTracker: { calls: number } = { calls: 0 };
 
   const session = initSession(config, "dry run spec");
   const deps: RankWidth1Deps = {
     worktrees: {
       ensureParentWorktree: () => {
-        parentEnsureCalls += 1;
+        parentEnsureTracker.calls += 1;
         mkdirSync(join(sourceCheckout, kitchenDir, "dishes", session.sessionId, "trees", "parent"), {
           recursive: true,
         });
@@ -294,11 +425,16 @@ async function runDryRunSkipsParentSelfcheck(): Promise<void> {
     },
   };
 
-  assert(parentEnsureCalls === 0, "dry-run should not call ensureParentWorktree");
+  if (parentEnsureTracker.calls !== 0) {
+    throw new Error("loop-width1 selfcheck failed: dry-run should not call ensureParentWorktree");
+  }
   assert(session.parentWorktreePath === undefined, "dry-run session should not set parent path");
 
+  const callsBeforeOpen = parentEnsureTracker.calls;
   openDishParentWorktree(sourceCheckout, config, session, deps);
-  assert(parentEnsureCalls === 1, "explicit parent open should call ensure once");
+  if (parentEnsureTracker.calls !== callsBeforeOpen + 1) {
+    throw new Error("loop-width1 selfcheck failed: explicit parent open should call ensure once");
+  }
 
   const loaded = loadSession(config);
   assert(loaded?.parentWorktreePath !== undefined, "parent path should persist after explicit open");
@@ -309,10 +445,15 @@ async function runDryRunSkipsParentSelfcheck(): Promise<void> {
 
 async function runLoopWidth1Selfcheck(): Promise<void> {
   runLoopSdkImportBoundary();
-  runMergeAuditStubSelfcheck();
+  await runMergeAuditStubSelfcheck();
   runWidth1SelectionSelfcheck();
   await runParentAndChildFlowSelfcheck();
   await runMergeChainSelfcheck();
+  await runMergeConflictRecoverySelfcheck();
+  await runChildAuditFixRoutingSelfcheck();
+  await runParentAuditFixRoutingSelfcheck();
+  await runMergeAuditRollbackSelfcheck();
+  await runChildCommitBeforeMergeSelfcheck();
   await runDryRunSkipsParentSelfcheck();
 }
 

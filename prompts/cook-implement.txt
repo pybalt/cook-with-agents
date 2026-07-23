@@ -17,6 +17,7 @@ Rules:
 - Do not refactor unrelated code or expand scope
 - Add or update tests when the acceptance criteria require them
 - You may run targeted checks from the plating courses above; the full pipeline runs externally after you finish
+- Before finishing, stage and commit all changes in this worktree (`git add -A` then `git commit -m "..."`). The harness merges your branch, not uncommitted files
 - Do not modify {{planPath}} or {{reviewPath}}
 
 If you cannot complete the step (missing information, contradictory plan, environment problem), stop and start your summary with "BLOCKED:" followed by the reason.

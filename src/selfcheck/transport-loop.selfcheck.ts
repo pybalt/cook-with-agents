@@ -1,0 +1,92 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RecoverableSessionError } from "../agents/errors.js";
+import { initSession, loadSession } from "../kitchen/state.js";
+import {
+  escalateTransportExhaustion,
+  runWithTransportRetry,
+  transportBackoffMs,
+} from "../loop/transport-retry.js";
+import type { GrillConfig } from "../types/types.js";
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`transport-loop selfcheck failed: ${message}`);
+  }
+}
+
+function baseConfig(cwd: string): GrillConfig {
+  return {
+    chef: { id: "mock-chef" },
+    cook: { id: "mock-cook" },
+    cwd,
+    kitchenDir: ".kitchen-transport-loop",
+    testCommand: "true",
+    testCommands: ["true"],
+    maxIterations: 1,
+    maxFixAttemptsPerSlice: 1,
+    maxParallelSteps: 1,
+    maxTransportRetries: 3,
+    persistExecutorSession: false,
+    sessionTtlDays: 7,
+    maxSessions: 10,
+    apiKey: "",
+  };
+}
+
+async function runTransportRetrySelfcheck(): Promise<void> {
+  const cwd = mkdtempSync(join(tmpdir(), "cook-transport-loop-"));
+  try {
+    const config = baseConfig(cwd);
+    const session = initSession(config, "transport retry spec");
+
+    assert(transportBackoffMs(1) === 100, "first backoff should be 100ms");
+    assert(transportBackoffMs(3) === 400, "third backoff should be 400ms");
+    assert(transportBackoffMs(10) === 1000, "backoff should cap at 1000ms");
+
+    let failCalls = 0;
+    const exhausted = await runWithTransportRetry(config, session, "mock phase", async () => {
+      failCalls += 1;
+      throw new RecoverableSessionError(`transport fail ${failCalls}`);
+    });
+    assert(exhausted.status === "exhausted", "should exhaust retry budget");
+    assert(failCalls === 3, "should attempt exactly maxTransportRetries times");
+    assert(
+      (session.recoveryNotes?.match(/Transport stall/g) ?? []).length === 3,
+      "each attempt should append recovery notes",
+    );
+
+    let successCalls = 0;
+    const recovered = await runWithTransportRetry(config, session, "mock recover", async () => {
+      successCalls += 1;
+      if (successCalls < 2) {
+        throw new RecoverableSessionError("transient");
+      }
+      return "ok";
+    });
+    assert(recovered.status === "ok" && recovered.value === "ok", "should succeed after retry");
+    assert(successCalls === 2, "should succeed on second attempt");
+
+    let fatalThrown = false;
+    try {
+      await runWithTransportRetry(config, session, "mock fatal", async () => {
+        throw new Error("not recoverable");
+      });
+    } catch {
+      fatalThrown = true;
+    }
+    assert(fatalThrown, "non-recoverable errors should propagate");
+
+    escalateTransportExhaustion(config, session, "mock phase");
+    assert(session.phase === "recovery", "exhaustion should move dish to recovery");
+
+    const persisted = loadSession(config);
+    assert(persisted?.phase === "recovery", "recovery phase should persist");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+await runTransportRetrySelfcheck();
+console.log("transport-loop selfcheck passed");

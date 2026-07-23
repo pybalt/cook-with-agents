@@ -11,6 +11,7 @@ import {
   chefReviewPrompt,
   cookFixPrompt,
   cookImplementPrompt,
+  cookMergeAuditFixPrompt,
   buildPlatingPipelineVars,
   buildPlatingReviewVars,
   fill,
@@ -42,6 +43,8 @@ import {
   resolveResumeAction,
   type LoopEntry,
 } from "./resume-action.js";
+import { escalateTransportExhaustion, runWithTransportRetry } from "./transport-retry.js";
+import { createChefMergeAuditPorts } from "./merge-audit.js";
 import { installSignalHandlers } from "./signal-shutdown.js";
 import { accumulateSessionUsage } from "../types/usage.js";
 import {
@@ -53,6 +56,7 @@ import {
   type RankWidth1Deps,
   type Width1CookOutcome,
 } from "./rank-width1.js";
+import { handleWidth1CookOutcome, escalateMergeAuditFixAttempts } from "./width1-cook-outcome.js";
 
 const SIGNAL_EXIT_CODE = 130;
 
@@ -124,25 +128,6 @@ function redactTestOutput(config: GrillConfig, output: string): string {
   return redactSecrets(output.slice(0, 50000), config.apiKey);
 }
 
-function extractBlockedLine(output: string): string {
-  const match = output.match(/^\s*(BLOCKED:.*)$/m);
-  return match?.[1]?.trim() ?? "BLOCKED: (no reason given)";
-}
-
-function writeCookBlockedReview(
-  config: GrillConfig,
-  session: SessionState,
-  output: string,
-  phase: "implement" | "fix",
-): void {
-  const blockedLine = extractBlockedLine(output);
-  writeReview(
-    config,
-    session,
-    `## Cook BLOCKED (${phase})\n\n${blockedLine}\n`,
-  );
-}
-
 function writeFixAttemptsExhaustedReview(config: GrillConfig, session: SessionState): void {
   const prior = readReviewBody(config, session);
   const note = [
@@ -164,6 +149,84 @@ function promptVars(config: GrillConfig, session: SessionState): Record<string, 
   };
 }
 
+function buildMergeAuditFixPrompt(
+  config: GrillConfig,
+  session: SessionState,
+): string {
+  return fill(cookMergeAuditFixPrompt, {
+    ...promptVars(config, session),
+    mergeAuditNotes: session.mergeAuditNotes?.trim() ?? "(no merge audit notes)",
+  });
+}
+
+async function runWidth1RankWithChildFixLoop(
+  sourceCheckout: string,
+  config: GrillConfig,
+  session: SessionState,
+  rankDeps: RankWidth1Deps,
+  createCook: (cwd: string) => CookPort,
+  initial: { mode: "implement" } | { mode: "fix-on-child" },
+  startingOutcome?: Width1CookOutcome,
+): Promise<boolean> {
+  let mergeAuditFixAttempts = 0;
+  let firstPass = true;
+
+  let outcome =
+    startingOutcome ??
+    (initial.mode === "implement"
+      ? await runWidth1ImplementRank(
+          sourceCheckout,
+          config,
+          session,
+          createCook,
+          fill(cookImplementPrompt, promptVars(config, session)),
+          rankDeps,
+        )
+      : await runWidth1FixRank(
+          sourceCheckout,
+          config,
+          session,
+          createCook,
+          buildMergeAuditFixPrompt(config, session),
+          rankDeps,
+        ));
+
+  for (;;) {
+    const handle = handleWidth1CookOutcome(
+      config,
+      session,
+      outcome,
+      firstPass && initial.mode === "implement" ? "implement" : "fix",
+    );
+    firstPass = false;
+    if (handle === "continue") {
+      return false;
+    }
+    if (handle === "stop") {
+      return true;
+    }
+
+    mergeAuditFixAttempts += 1;
+    session.fixAttempts += 1;
+    saveSession(config, session);
+
+    if (mergeAuditFixAttempts >= config.maxFixAttemptsPerSlice) {
+      const stepId = session.currentRankId ?? "unknown";
+      escalateMergeAuditFixAttempts(config, session, stepId);
+      return true;
+    }
+
+    outcome = await runWidth1FixRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      buildMergeAuditFixPrompt(config, session),
+      rankDeps,
+    );
+  }
+}
+
 async function phaseWidth1Implement(
   sourceCheckout: string,
   config: GrillConfig,
@@ -172,16 +235,9 @@ async function phaseWidth1Implement(
   createCook: (cwd: string) => CookPort,
 ): Promise<boolean> {
   saveSession(config, session);
-  const prompt = fill(cookImplementPrompt, promptVars(config, session));
-  const outcome = await runWidth1ImplementRank(
-    sourceCheckout,
-    config,
-    session,
-    createCook,
-    prompt,
-    rankDeps,
-  );
-  return handleWidth1CookOutcome(config, session, outcome, "implement");
+  return runWidth1RankWithChildFixLoop(sourceCheckout, config, session, rankDeps, createCook, {
+    mode: "implement",
+  });
 }
 
 async function phaseWidth1Fix(
@@ -211,38 +267,26 @@ async function phaseWidth1Fix(
     prompt,
     rankDeps,
   );
-  return handleWidth1CookOutcome(config, session, outcome, "fix");
+  const handle = handleWidth1CookOutcome(config, session, outcome, "fix");
+  if (handle === "fix-on-child") {
+    return runWidth1RankWithChildFixLoop(
+      sourceCheckout,
+      config,
+      session,
+      rankDeps,
+      createCook,
+      { mode: "fix-on-child" },
+      outcome,
+    );
+  }
+  return handle === "stop";
 }
 
-function handleWidth1CookOutcome(
-  config: GrillConfig,
-  session: SessionState,
-  outcome: Width1CookOutcome,
-  phase: "implement" | "fix",
-): boolean {
-  switch (outcome.type) {
-    case "blocked":
-      writeCookBlockedReview(config, session, outcome.output, phase);
-      session.phase = "failed";
-      saveSession(config, session);
-      log(config, session, "grease fire on the line — cook yelled BLOCKED");
-      return true;
-    case "no-ready-step":
-      session.phase = "failed";
-      saveSession(config, session);
-      log(config, session, "no ready plan step for width-1 rank");
-      return true;
-    case "merge-conflict":
-    case "merge-recovery-failed":
-    case "audit-failed":
-      session.phase = "recovery";
-      saveSession(config, session);
-      log(config, session, `rank halted — ${outcome.type} on step ${outcome.stepId}`);
-      return true;
-    case "implemented":
-      saveSession(config, session);
-      return false;
+function chefAgentConfig(config: GrillConfig, session: SessionState): GrillConfig {
+  if (session.parentWorktreePath) {
+    return configWithCwd(config, session.parentWorktreePath);
   }
+  return config;
 }
 
 async function phasePlan(
@@ -250,14 +294,21 @@ async function phasePlan(
   session: SessionState,
   ports: LoopPorts,
   hooks?: AgentRunHooks,
-): Promise<void> {
+): Promise<boolean> {
   session.phase = "plan";
   session.iteration += 1;
   saveSession(config, session);
 
   const prompt = fill(chefPlanPrompt, promptVars(config, session));
-  await ports.runChef(config, prompt, hooks);
+  const result = await runWithTransportRetry(config, session, "chef plan", () =>
+    ports.runChef(chefAgentConfig(config, session), prompt, hooks),
+  );
+  if (result.status === "exhausted") {
+    escalateTransportExhaustion(config, session, "chef plan");
+    return true;
+  }
   log(config, session, "chef is writing the recipe");
+  return false;
 }
 
 async function phaseReview(
@@ -266,7 +317,7 @@ async function phaseReview(
   testResult: TestResult,
   ports: LoopPorts,
   hooks?: AgentRunHooks,
-): Promise<string> {
+): Promise<string | null> {
   session.phase = "review";
   session.lastTestExitCode = testResult.exitCode;
   saveSession(config, session);
@@ -279,15 +330,22 @@ async function phaseReview(
     testOutput: redactTestOutput(config, testResult.combined),
   });
 
-  const output = await ports.runChef(config, prompt, hooks);
-  writeReview(config, session, output);
-  return output;
+  const result = await runWithTransportRetry(config, session, "chef review", () =>
+    ports.runChef(chefAgentConfig(config, session), prompt, hooks),
+  );
+  if (result.status === "exhausted") {
+    escalateTransportExhaustion(config, session, "chef review");
+    return null;
+  }
+  writeReview(config, session, result.value);
+  return result.value;
 }
 
 type TestCycleOutcome = "slice-passed" | "stopped";
 
 async function runTestCycle(
-  config: GrillConfig,
+  harnessConfig: GrillConfig,
+  parentPlatingConfig: GrillConfig,
   session: SessionState,
   _cook: CookPort,
   ports: LoopPorts,
@@ -302,14 +360,14 @@ async function runTestCycle(
     if (isShutdownRequested()) return "stopped";
 
     session.phase = "test";
-    saveSession(config, session);
-    log(config, session, formatPlatingStartLog(config.testCommands));
-    const testResult = ports.runTests(config);
+    saveSession(harnessConfig, session);
+    log(harnessConfig, session, formatPlatingStartLog(harnessConfig.testCommands));
+    const testResult = ports.runTests(parentPlatingConfig);
     if (testResult.exitCode !== 0) {
       const failed = parseFailedCourseFromCombined(testResult.combined);
       if (failed) {
         log(
-          config,
+          harnessConfig,
           session,
           formatPlatingFailureLog(failed.index, failed.total, failed.command),
         );
@@ -318,37 +376,38 @@ async function runTestCycle(
 
     if (isShutdownRequested()) return "stopped";
 
-    const reviewOutput = await phaseReview(config, session, testResult, ports, hooks);
+    const reviewOutput = await phaseReview(harnessConfig, session, testResult, ports, hooks);
 
     if (isShutdownRequested()) return "stopped";
+    if (reviewOutput === null) return "stopped";
 
     const verdict = parseVerdict(reviewOutput) ?? "FAIL";
     session.lastVerdict = verdict;
-    saveSession(config, session);
+    saveSession(harnessConfig, session);
 
     if (verdict === "DONE") {
-      completeCurrentPlanSlice(config, session, { finalize: true });
+      completeCurrentPlanSlice(harnessConfig, session, { finalize: true });
       session.phase = "done";
-      saveSession(config, session);
-      log(config, session, "service complete — kitchen closed");
+      saveSession(harnessConfig, session);
+      log(harnessConfig, session, "service complete — kitchen closed");
       return "stopped";
     }
 
     if (verdict === "PASS" && testResult.exitCode === 0) {
-      completeCurrentPlanSlice(config, session);
+      completeCurrentPlanSlice(harnessConfig, session);
       accepted = true;
       session.sliceIndex += 1;
       session.fixAttempts = 0;
       clearWidth1RankStep(session);
-      log(config, session, "chef says: send it — next course");
+      log(harnessConfig, session, "chef says: send it — next course");
       break;
     }
 
-    if (session.fixAttempts >= config.maxFixAttemptsPerSlice) {
-      writeFixAttemptsExhaustedReview(config, session);
+    if (session.fixAttempts >= harnessConfig.maxFixAttemptsPerSlice) {
+      writeFixAttemptsExhaustedReview(harnessConfig, session);
       session.phase = "failed";
-      saveSession(config, session);
-      log(config, session, "86'd this dish — kitchen stopped");
+      saveSession(harnessConfig, session);
+      log(harnessConfig, session, "86'd this dish — kitchen stopped");
       return "stopped";
     }
 
@@ -356,7 +415,7 @@ async function runTestCycle(
       if (
         await phaseWidth1Fix(
           sourceCheckout,
-          config,
+          harnessConfig,
           session,
           rankDeps,
           createChildCook,
@@ -375,8 +434,8 @@ async function runTestCycle(
 
   if (!accepted) {
     session.phase = "failed";
-    saveSession(config, session);
-    log(config, session, "86'd this dish — kitchen stopped");
+    saveSession(harnessConfig, session);
+    log(harnessConfig, session, "86'd this dish — kitchen stopped");
   }
 
   return accepted ? "slice-passed" : "stopped";
@@ -412,6 +471,8 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           phase: session.phase,
           lastVerdict: session.lastVerdict,
           force: options.force,
+          currentRankId: session.currentRankId,
+          childWorktreePaths: session.childWorktreePaths,
           failureMessage: formatResumeFailureMessage(
             readReviewBody(config, session),
             session,
@@ -430,6 +491,13 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           session.fixAttempts = 0;
           saveSession(config, session);
           log(config, session, "force restart of failed slice");
+        } else if (session.phase === "recovery") {
+          session.phase = "plan";
+          session.fixAttempts = 0;
+          saveSession(config, session);
+          log(config, session, "resuming from recovery — chef replanning");
+        } else if (loopEntry === "fix-on-child") {
+          log(config, session, "resuming fix-on-child on active rank step");
         } else if (loopEntry === "test-cycle") {
           log(config, session, `continuing from ${session.phase} without re-implementing`);
         }
@@ -453,15 +521,24 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
 
     if (options.dryRun) {
       log(config, session, "chef is drafting the menu only — burners off");
-      await phasePlan(config, session, ports, { logUsage: false });
+      if (await phasePlan(config, session, ports, { logUsage: false })) {
+        return 0;
+      }
       const planPath = harnessRelativePath(config, session.sessionId, "PLAN.md");
       console.log(planPath);
       return 0;
     }
 
-    const parentPath = openDishParentWorktree(sourceCheckout, config, session, rankDeps);
-    const activeConfig = configWithCwd(config, parentPath);
-    log(activeConfig, session, `parent worktree ready at ${parentPath}`);
+    let shutdownRequested = false;
+
+    const parentPath = openDishParentWorktree(
+      sourceCheckout,
+      config,
+      session,
+      { ...rankDeps, isShutdownRequested: () => shutdownRequested },
+    );
+    const parentPlatingConfig = configWithCwd(config, parentPath);
+    log(config, session, `parent worktree ready at ${parentPath}`);
 
     const agentHooks: AgentRunHooks = {
       onUsage: (role, usage) => {
@@ -471,28 +548,61 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       },
     };
 
+    const rankDepsWithShutdown: RankWidth1Deps = {
+      ...rankDeps,
+      isShutdownRequested: () => shutdownRequested,
+      mergeAudit:
+        rankDeps.mergeAudit ??
+        createChefMergeAuditPorts(
+          config,
+          chefAgentConfig(config, session),
+          session,
+          ports.runChef,
+          agentHooks,
+        ),
+    };
+
     const cook = ports.createCook({
-      config: activeConfig,
+      config: parentPlatingConfig,
       existingAgentId: session.executorAgentId,
       onAgentIdChange: (agentId) => {
         session.executorAgentId = agentId;
-        saveSession(activeConfig, session);
+        saveSession(config, session);
       },
       hooks: agentHooks,
     });
 
-    const createChildCook = (cwd: string): CookPort =>
-      ports.createCook({
-        config: configWithCwd(activeConfig, cwd),
+    const activeChildRef: { current: CookPort | null } = { current: null };
+
+    const createChildCook = (cwd: string): CookPort => {
+      const childCook = ports.createCook({
+        config: configWithCwd(parentPlatingConfig, cwd),
         existingAgentId: session.executorAgentId,
         onAgentIdChange: (agentId) => {
           session.executorAgentId = agentId;
-          saveSession(activeConfig, session);
+          saveSession(config, session);
         },
         hooks: agentHooks,
       });
+      const wrapper: CookPort = {
+        agentId: childCook.agentId,
+        async send(prompt: string) {
+          return await childCook.send(prompt);
+        },
+        async cancelActiveRun() {
+          return childCook.cancelActiveRun();
+        },
+        async close() {
+          await childCook.close();
+          if (activeChildRef.current === wrapper) {
+            activeChildRef.current = null;
+          }
+        },
+      };
+      activeChildRef.current = wrapper;
+      return wrapper;
+    };
 
-    let shutdownRequested = false;
     const removeSignalHandlers = ports.installSignalHandlers({
       onForceExit: () => {
         harnessLock.release();
@@ -502,7 +612,8 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         if (shutdownRequested) return;
         shutdownRequested = true;
         log(config, session, "shutdown requested — cancelling active cook run");
-        await cook.cancelActiveRun();
+        const cancellable = activeChildRef.current ?? cook;
+        await cancellable.cancelActiveRun();
         saveSession(config, session);
       },
     });
@@ -512,8 +623,18 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         const earlyExit = shutdownExitIfRequested(shutdownRequested);
         if (earlyExit !== null) return earlyExit;
 
+        if (session.phase === "recovery") {
+          log(config, session, "recovery — chef replanning with prior notes");
+          session.phase = "plan";
+          session.fixAttempts = 0;
+          loopEntry = "new-slice";
+          saveSession(config, session);
+        }
+
         if (loopEntry === "new-slice") {
-          await phasePlan(activeConfig, session, ports, agentHooks);
+          if (await phasePlan(config, session, ports, agentHooks)) {
+            return shutdownExitIfRequested(shutdownRequested) ?? 0;
+          }
           const afterPlan = shutdownExitIfRequested(shutdownRequested);
           if (afterPlan !== null) return afterPlan;
 
@@ -521,10 +642,28 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
             if (
               await phaseWidth1Implement(
                 sourceCheckout,
-                activeConfig,
+                config,
                 session,
-                rankDeps,
+                rankDepsWithShutdown,
                 createChildCook,
+              )
+            ) {
+              return shutdownExitIfRequested(shutdownRequested) ?? 0;
+            }
+          } catch (err) {
+            if (shutdownRequested) return SIGNAL_EXIT_CODE;
+            throw err;
+          }
+        } else if (loopEntry === "fix-on-child") {
+          try {
+            if (
+              await runWidth1RankWithChildFixLoop(
+                sourceCheckout,
+                config,
+                session,
+                rankDepsWithShutdown,
+                createChildCook,
+                { mode: "fix-on-child" },
               )
             ) {
               return shutdownExitIfRequested(shutdownRequested) ?? 0;
@@ -539,14 +678,15 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         if (afterImplement !== null) return afterImplement;
 
         const outcome = await runTestCycle(
-          activeConfig,
+          config,
+          parentPlatingConfig,
           session,
           cook,
           ports,
           () => shutdownRequested,
           agentHooks,
           sourceCheckout,
-          rankDeps,
+          rankDepsWithShutdown,
           createChildCook,
         );
         const afterTest = shutdownExitIfRequested(shutdownRequested);
@@ -559,13 +699,21 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         loopEntry = "new-slice";
       }
 
-      if (session.iteration >= config.maxIterations && session.phase !== "done") {
+      if (
+        session.iteration >= config.maxIterations &&
+        session.phase !== "done" &&
+        session.phase !== "recovery"
+      ) {
         session.phase = "failed";
         saveSession(config, session);
         log(config, session, "86'd this dish — kitchen stopped");
       }
     } finally {
       removeSignalHandlers();
+      const childToClose = activeChildRef.current;
+      if (childToClose !== null) {
+        await childToClose.close();
+      }
       await cook.close();
     }
   } finally {

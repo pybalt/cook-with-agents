@@ -38,3 +38,4 @@ export {
   removeChildWorktree,
   rollbackRankChildren,
 } from "./lifecycle.js";
+export { commitChildWorktreeIfDirty, commitWorktreeIfDirty } from "./child-commit.js";

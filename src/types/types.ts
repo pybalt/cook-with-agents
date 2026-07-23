@@ -21,6 +21,7 @@ export interface GrillConfig {
   maxIterations: number;
   maxFixAttemptsPerSlice: number;
   maxParallelSteps: number;
+  maxTransportRetries: number;
   persistExecutorSession: boolean;
   sessionTtlDays: number;
   maxSessions: number;

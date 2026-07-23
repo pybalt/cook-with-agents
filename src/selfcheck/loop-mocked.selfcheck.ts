@@ -1,13 +1,18 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { RecoverableSessionError } from "../agents/errors.js";
 import { runGrillLoop } from "../loop/loop.js";
 import type { LoopPorts } from "../loop/loop-ports.js";
 import { loadSession, pathFor } from "../kitchen/state.js";
 import type { GrillRunOptions, SessionState } from "../types/types.js";
 import type { RankWidth1Deps } from "../loop/rank-width1.js";
+import {
+  stubChildMergeAudit,
+  stubParentMergeAudit,
+} from "../loop/merge-audit-stub.js";
 
-function assert(condition: boolean, message: string): void {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
     throw new Error(`loop-mocked selfcheck failed: ${message}`);
   }
@@ -30,7 +35,7 @@ function isReviewPrompt(prompt: string): boolean {
 function createMockRankDeps(
   cwd: string,
   config: GrillRunOptions,
-  tracker: { removedStepIds: string[] },
+  tracker: { removedStepIds: string[]; mergeCallCount?: number },
 ): RankWidth1Deps {
   const dishPaths = () => {
     const session = loadSession(config);
@@ -42,6 +47,10 @@ function createMockRankDeps(
   };
 
   return {
+    mergeAudit: {
+      runChildMergeAudit: stubChildMergeAudit,
+      runParentMergeAudit: stubParentMergeAudit,
+    },
     worktrees: {
       ensureParentWorktree: () => {
         const { parentPath } = dishPaths();
@@ -54,7 +63,11 @@ function createMockRankDeps(
         mkdirSync(path, { recursive: true });
         return { stepId, path, branch: `child-${stepId}` };
       },
-      mergeChildIntoParent: () => {},
+      mergeChildIntoParent: () => {
+        if (tracker.mergeCallCount !== undefined) {
+          tracker.mergeCallCount += 1;
+        }
+      },
       removeChildWorktree: (_ctx, stepId) => {
         tracker.removedStepIds.push(stepId);
       },
@@ -73,6 +86,7 @@ function makeBaseOptions(cwd: string, ports: LoopPorts, overrides?: Partial<Gril
     maxIterations: 10,
     maxFixAttemptsPerSlice: 5,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: false,
     sessionTtlDays: 15,
     maxSessions: 20,
@@ -88,11 +102,16 @@ function makeBaseOptions(cwd: string, ports: LoopPorts, overrides?: Partial<Gril
 }
 
 function createMockPorts(
-  config: GrillRunOptions,
+  harnessConfig: GrillRunOptions,
   getSession: () => SessionState | null,
   reviews: string[],
   cookOutputs: string[] = ["implemented"],
-  tracker: { lastCookCwd: string | null; lastTestCwd: string | null },
+  tracker: {
+    lastCookCwd: string | null;
+    lastTestCwd: string | null;
+    planChefCwd: string | null;
+    reviewChefCwd: string | null;
+  },
 ): LoopPorts {
   const reviewQueue = [...reviews];
   const cookQueue = [...cookOutputs];
@@ -101,16 +120,18 @@ function createMockPorts(
   return {
     runChef: async (cfg, prompt) => {
       if (!isReviewPrompt(prompt)) {
-        const session = getSession() ?? loadSession(cfg);
+        tracker.planChefCwd = cfg.cwd;
+        const session = getSession() ?? loadSession(harnessConfig);
         if (!session) {
           throw new Error("loop-mocked selfcheck failed: session missing during plan");
         }
         if (!planWritten) {
-          writeFileSync(pathFor(cfg, session.sessionId, "PLAN.md"), MOCK_PLAN);
+          writeFileSync(pathFor(harnessConfig, session.sessionId, "PLAN.md"), MOCK_PLAN);
           planWritten = true;
         }
         return "planned";
       }
+      tracker.reviewChefCwd = cfg.cwd;
       return reviewQueue.shift() ?? "review without verdict line";
     },
     createCook: (params) => ({
@@ -155,10 +176,19 @@ async function withTempHarness(
   }
 }
 
+function makeTracker() {
+  return {
+    lastCookCwd: null as string | null,
+    lastTestCwd: null as string | null,
+    planChefCwd: null as string | null,
+    reviewChefCwd: null as string | null,
+  };
+}
+
 async function runPassThenDoneSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd) => {
     let sessionRef: SessionState | null = null;
-    const tracker = { lastCookCwd: null as string | null, lastTestCwd: null as string | null };
+    const tracker = makeTracker();
     const removed = { removedStepIds: [] as string[] };
     const options = makeBaseOptions(cwd, {} as LoopPorts);
     options.ports = createMockPorts(
@@ -183,20 +213,112 @@ async function runPassThenDoneSelfcheck(): Promise<void> {
     assert(loaded.parentWorktreePath !== undefined, "parent worktree path should be set on open");
     assert(tracker.lastTestCwd === loaded.parentWorktreePath, "plating should use parent cwd");
     assert(
+      tracker.planChefCwd === loaded.parentWorktreePath,
+      "chef plan should use parent cwd",
+    );
+    assert(
+      tracker.reviewChefCwd === loaded.parentWorktreePath,
+      "chef review should use parent cwd",
+    );
+    assert(
       tracker.lastCookCwd !== null && tracker.lastCookCwd !== loaded.parentWorktreePath,
       "cook should run in child cwd, not parent",
     );
     assert(removed.removedStepIds.includes("step-0"), "child worktree remove should be invoked");
 
-    const plan = readFileSync(pathFor(options, loaded.sessionId, "PLAN.md"), "utf8");
+    const planPath = pathFor(options, loaded.sessionId, "PLAN.md");
+    assert(existsSync(planPath), "PLAN should exist under source-checkout dish dir");
+    const plan = readFileSync(planPath, "utf8");
     assert(plan.includes("- [x] Step 0:"), "PASS should mark step 0 complete in PLAN");
     assert(plan.includes("(none — recipe complete)"), "DONE should finalize PLAN");
+    const reviewPath = pathFor(options, loaded.sessionId, "REVIEW.md");
+    assert(existsSync(reviewPath), "REVIEW should exist under source-checkout dish dir");
+    const nestedPlan = join(
+      loaded.parentWorktreePath!,
+      options.kitchenDir,
+      "dishes",
+      loaded.sessionId,
+      "PLAN.md",
+    );
+    const nestedReview = join(
+      loaded.parentWorktreePath!,
+      options.kitchenDir,
+      "dishes",
+      loaded.sessionId,
+      "REVIEW.md",
+    );
+    assert(!existsSync(nestedPlan), "PLAN must not be written under parent worktree");
+    assert(!existsSync(nestedReview), "REVIEW must not be written under parent worktree");
+  });
+}
+
+async function runShutdownCancelsChildSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[], mergeCallCount: 0 };
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    let childCancelCalled = false;
+    let childCloseCalled = false;
+    let shutdownReady!: () => void;
+    const sendEntered = new Promise<void>((resolve) => {
+      shutdownReady = resolve;
+    });
+
+    const options = makeBaseOptions(cwd, {} as LoopPorts, {
+      maxIterations: 2,
+      maxFixAttemptsPerSlice: 0,
+    });
+
+    const basePorts = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: PASS"],
+      ["implemented"],
+      tracker,
+    );
+
+    options.ports = {
+      ...basePorts,
+      createCook: (params) => ({
+        agentId: "mock-cook",
+        async send() {
+          tracker.lastCookCwd = params.config.cwd;
+          shutdownReady();
+          await sendGate;
+          return "implemented";
+        },
+        async cancelActiveRun() {
+          childCancelCalled = true;
+          releaseSend();
+        },
+        async close() {
+          childCloseCalled = true;
+        },
+      }),
+      installSignalHandlers: ({ onGracefulShutdown }) => {
+        void sendEntered.then(async () => {
+          await onGracefulShutdown();
+        });
+        return () => {};
+      },
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    const exitCode = await runGrillLoop(options);
+    assert(childCancelCalled, "graceful shutdown should cancel active child cook");
+    assert(childCloseCalled, "graceful shutdown should close active child cook");
+    assert(removed.mergeCallCount === 0, "shutdown mid-send must not merge child into parent");
+    assert(exitCode === 130, "shutdown mid-send should exit with signal code");
   });
 }
 
 async function runDryRunSkipsWorktreesSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd) => {
-    const tracker = { lastCookCwd: null as string | null, lastTestCwd: null as string | null };
+    const tracker = makeTracker();
     const removed = { removedStepIds: [] as string[] };
     const options = makeBaseOptions(cwd, {} as LoopPorts, { dryRun: true });
     options.ports = createMockPorts(options, () => loadSession(options), [], [], tracker);
@@ -206,7 +328,9 @@ async function runDryRunSkipsWorktreesSelfcheck(): Promise<void> {
     assert(exitCode === 0, "dry-run should exit 0");
 
     const loaded = loadSession(options);
-    assert(loaded !== null, "dry-run should create session");
+    if (loaded === null) {
+      throw new Error("dry-run should create session");
+    }
     assert(loaded.parentWorktreePath === undefined, "dry-run must not set parent worktree path");
     assert(removed.removedStepIds.length === 0, "dry-run must not remove child worktrees");
   });
@@ -215,7 +339,7 @@ async function runDryRunSkipsWorktreesSelfcheck(): Promise<void> {
 async function runMissingVerdictSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd) => {
     let sessionRef: SessionState | null = null;
-    const tracker = { lastCookCwd: null as string | null, lastTestCwd: null as string | null };
+    const tracker = makeTracker();
     const removed = { removedStepIds: [] as string[] };
     const options = makeBaseOptions(cwd, {} as LoopPorts, {
       maxIterations: 1,
@@ -246,7 +370,7 @@ async function runMissingVerdictSelfcheck(): Promise<void> {
 async function runBlockedSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd) => {
     let sessionRef: SessionState | null = null;
-    const tracker = { lastCookCwd: null as string | null, lastTestCwd: null as string | null };
+    const tracker = makeTracker();
     const removed = { removedStepIds: [] as string[] };
     const options = makeBaseOptions(cwd, {} as LoopPorts);
     options.ports = createMockPorts(
@@ -271,11 +395,58 @@ async function runBlockedSelfcheck(): Promise<void> {
   });
 }
 
+async function runTransportExhaustionSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    let sendCalls = 0;
+    const options = makeBaseOptions(cwd, {} as LoopPorts, {
+      maxTransportRetries: 2,
+      maxIterations: 5,
+    });
+    const basePorts = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: PASS\n"],
+      ["should not reach"],
+      tracker,
+    );
+    options.ports = {
+      ...basePorts,
+      createCook: (params) => ({
+        agentId: "mock-cook",
+        async send() {
+          tracker.lastCookCwd = params.config.cwd;
+          sendCalls += 1;
+          throw new RecoverableSessionError(`mock transport ${sendCalls}`);
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      }),
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    await runGrillLoop(options);
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after transport exhaustion");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "recovery", "transport exhaustion should set recovery phase");
+    assert(sendCalls === 2, "cook send attempts must equal maxTransportRetries");
+    assert((loaded.recoveryNotes?.length ?? 0) > 0, "transport exhaustion should persist recoveryNotes");
+  });
+}
+
 async function runLoopMockedSelfcheck(): Promise<void> {
   await runPassThenDoneSelfcheck();
   await runDryRunSkipsWorktreesSelfcheck();
   await runMissingVerdictSelfcheck();
   await runBlockedSelfcheck();
+  await runShutdownCancelsChildSelfcheck();
+  await runTransportExhaustionSelfcheck();
 }
 
 await runLoopMockedSelfcheck();

@@ -397,6 +397,17 @@ export function appendRecoveryNotes(session: SessionState, note: string): void {
   session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
 }
 
+export function appendMergeAuditNotes(
+  session: SessionState,
+  label: string,
+  note: string,
+): void {
+  const entry = `[${label}]\n${note.trim()}`;
+  session.mergeAuditNotes = session.mergeAuditNotes
+    ? `${session.mergeAuditNotes}\n\n${entry}`
+    : entry;
+}
+
 export function formatLogLine(message: string, iso: string = new Date().toISOString()): string {
   return `[cook ${iso}] ${message}\n`;
 }

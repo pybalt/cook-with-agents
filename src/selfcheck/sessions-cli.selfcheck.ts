@@ -37,6 +37,7 @@ function makeConfig(cwd: string): GrillConfig {
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 10,

@@ -3,7 +3,10 @@ import {
   AgentNotFoundError,
   CursorAgentError,
 } from "@cursor/sdk";
+import { isNodeTransportFailure } from "../../agents/is-node-transport-failure.js";
 import { ProviderFatalError, RecoverableSessionError } from "../../agents/errors.js";
+
+export type ProviderErrorClass = "recoverable" | "fatal";
 
 function isAgentBusyError(err: unknown): boolean {
   if (err instanceof AgentBusyError) return true;
@@ -17,9 +20,27 @@ function isStaleAgentError(err: unknown): boolean {
   return /agent not found|not found|stale/i.test(message);
 }
 
+export function classifyProviderError(err: unknown): ProviderErrorClass {
+  if (err instanceof RecoverableSessionError) {
+    return "recoverable";
+  }
+  if (isAgentBusyError(err) || isStaleAgentError(err)) {
+    return "recoverable";
+  }
+  if (isNodeTransportFailure(err)) {
+    return "recoverable";
+  }
+  if (err instanceof ProviderFatalError) {
+    return "fatal";
+  }
+  if (err instanceof CursorAgentError) {
+    return "fatal";
+  }
+  return "fatal";
+}
+
 export function isRecoverableCursorError(err: unknown): boolean {
-  if (err instanceof RecoverableSessionError) return true;
-  return isAgentBusyError(err) || isStaleAgentError(err);
+  return classifyProviderError(err) === "recoverable";
 }
 
 export function toRecoverableSessionError(err: unknown): RecoverableSessionError {

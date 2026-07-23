@@ -9,6 +9,9 @@ import type {
 import type { AgentRunHooks } from "../agents/hooks.js";
 import { adaptCookSessionPort } from "../loop/cook-port-adapter.js";
 import type { GrillConfig } from "../types/types.js";
+import { isNodeTransportFailure } from "../agents/is-node-transport-failure.js";
+import { ProviderFatalError } from "../agents/errors.js";
+import { classifyProviderError } from "../providers/cursor/cursor-errors.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -77,6 +80,7 @@ function defaultGrillConfig(): GrillConfig {
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: false,
     sessionTtlDays: 15,
     maxSessions: 20,
@@ -146,10 +150,24 @@ function runCursorSdkImportBoundary(): void {
   }
 }
 
+function runTransportClassification(): void {
+  const transportErr = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  assert(isNodeTransportFailure(transportErr), "ECONNRESET should classify as transport failure");
+  assert(
+    classifyProviderError(transportErr) === "recoverable",
+    "transport failure should classify as recoverable",
+  );
+  assert(
+    classifyProviderError(new ProviderFatalError("invalid api key")) === "fatal",
+    "ProviderFatalError should classify as fatal",
+  );
+}
+
 async function runProviderContractSelfcheck(): Promise<void> {
   await runProviderSmoke();
   runUnknownProviderFailFast();
   runCursorSdkImportBoundary();
+  runTransportClassification();
 }
 
 await runProviderContractSelfcheck();

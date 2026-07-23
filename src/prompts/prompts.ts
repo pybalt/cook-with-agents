@@ -12,8 +12,11 @@ function load(name: string): string {
 
 export const chefPlanPrompt = load("chef-plan.txt");
 export const chefReviewPrompt = load("chef-review.txt");
+export const chefMergeAuditChildPrompt = load("chef-merge-audit-child.txt");
+export const chefMergeAuditParentPrompt = load("chef-merge-audit-parent.txt");
 export const cookImplementPrompt = load("cook-implement.txt");
 export const cookFixPrompt = load("cook-fix.txt");
+export const cookMergeAuditFixPrompt = load("cook-merge-audit-fix.txt");
 
 export function fill(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? "");

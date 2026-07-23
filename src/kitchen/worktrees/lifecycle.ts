@@ -22,6 +22,7 @@ import type {
   RollbackRankChildrenResult,
   WorktreeContext,
 } from "./types.js";
+import { commitWorktreeIfDirty } from "./child-commit.js";
 import { WorktreeMergeConflictError, WorktreeMergeRecoveryError } from "./types.js";
 
 function resolveContext(ctx: WorktreeContext): WorktreeContext {
@@ -111,17 +112,23 @@ function assertParentWorktreeClean(git: GitRunner, parentPath: string): void {
   }
 }
 
+function mergeInProgress(git: GitRunner, parentPath: string): boolean {
+  return runGitBestEffort(git, parentPath, ["rev-parse", "-q", "MERGE_HEAD"]).exitCode === 0;
+}
+
 function recoverParentAfterFailedMerge(
   git: GitRunner,
   parentPath: string,
   abortDetail: string,
 ): void {
-  const abortResult = runGitBestEffort(git, parentPath, ["merge", "--abort"]);
-  if (abortResult.exitCode !== 0) {
-    throw new WorktreeMergeRecoveryError(
-      parentPath,
-      abortResult.stderr.trim() || abortDetail,
-    );
+  if (mergeInProgress(git, parentPath)) {
+    const abortResult = runGitBestEffort(git, parentPath, ["merge", "--abort"]);
+    if (abortResult.exitCode !== 0) {
+      throw new WorktreeMergeRecoveryError(
+        parentPath,
+        abortResult.stderr.trim() || abortDetail,
+      );
+    }
   }
   assertParentWorktreeClean(git, parentPath);
 }
@@ -191,6 +198,12 @@ export function mergeChildIntoParent(
   const resolved = resolveContext(ctx);
   const parent = ensureParentWorktree(resolved, git);
   const child = ensureChildWorktree(resolved, stepId, git);
+
+  commitWorktreeIfDirty(
+    parent.path,
+    `parent: sync before merge step ${stepId}`,
+    git,
+  );
 
   const mergeResult = runGitBestEffort(git, parent.path, ["merge", "--no-edit", child.branch]);
   if (mergeResult.exitCode === 0) {
