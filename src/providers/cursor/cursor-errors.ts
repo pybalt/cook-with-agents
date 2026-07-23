@@ -49,12 +49,16 @@ export function toRecoverableSessionError(err: unknown): RecoverableSessionError
   return new RecoverableSessionError(message);
 }
 
-export function toChefStartupFatalError(err: unknown): Error {
+export function toProviderStartupFatalError(err: unknown, role: string): Error {
   if (err instanceof ProviderFatalError) return err;
   if (err instanceof CursorAgentError) {
-    return new ProviderFatalError(`chef startup failed: ${err.message}`);
+    return new ProviderFatalError(`${role} startup failed: ${err.message}`);
   }
   return err instanceof Error ? err : new Error(String(err));
+}
+
+export function toChefStartupFatalError(err: unknown): Error {
+  return toProviderStartupFatalError(err, "chef");
 }
 
 export function toCookResumeFatalError(err: unknown): Error {

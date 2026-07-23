@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parsePlanDag, type PlanStep } from "../dag/index.js";
 import { readPlanMarkdown } from "../kitchen/state.js";
+import { platingCourseLabels } from "../plating/plating-labels.js";
 import { parseFailedCourseFromCombined } from "../plating/run-tests-pipeline.js";
 import type { GrillConfig, SessionState, TestResult } from "../types/types.js";
 
@@ -34,9 +35,10 @@ export function formatTestCommandsList(commands: string[]): string {
 }
 
 export function buildPlatingPipelineVars(config: GrillConfig): Record<string, string> {
+  const labels = platingCourseLabels(config);
   return {
-    platingCourseCount: String(config.testCommands.length),
-    testCommandsList: formatTestCommandsList(config.testCommands),
+    platingCourseCount: String(labels.length),
+    testCommandsList: formatTestCommandsList(labels),
   };
 }
 
@@ -68,7 +70,7 @@ export function buildPlatingReviewVars(
   config: GrillConfig,
   testResult: TestResult,
 ): Record<string, string> {
-  const total = config.testCommands.length;
+  const total = platingCourseLabels(config).length;
   const failed =
     testResult.exitCode !== 0 ? parseFailedCourseFromCombined(testResult.combined) : null;
 

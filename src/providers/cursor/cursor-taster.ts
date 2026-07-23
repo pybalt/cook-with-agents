@@ -5,7 +5,7 @@ import type { AgentRunHooks } from "../../agents/hooks.js";
 import { modelLabel, recordUsage } from "./cursor-shared.js";
 import {
   classifyProviderError,
-  toChefStartupFatalError,
+  toProviderStartupFatalError,
   toRecoverableSessionError,
 } from "./cursor-errors.js";
 
@@ -31,6 +31,6 @@ export async function runCursorTaster(
     if (classifyProviderError(err) === "recoverable") {
       throw toRecoverableSessionError(err);
     }
-    throw toChefStartupFatalError(err);
+    throw toProviderStartupFatalError(err, "taster");
   }
 }

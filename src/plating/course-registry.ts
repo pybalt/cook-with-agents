@@ -4,6 +4,8 @@ import { CommandCourse, type CommandRunner } from "./command-course.js";
 import type { Course } from "./course.js";
 import { TasterCourse } from "./taster-course.js";
 
+export { platingCourseLabels } from "./plating-labels.js";
+
 export interface CourseRegistryDeps {
   runCommand?: CommandRunner;
   runTaster?: TasterRunner;
@@ -27,22 +29,6 @@ export function buildCourseFromSpec(
     throw new Error("taster course requires a taster runner");
   }
   return new TasterCourse(spec.brief, spec.label, deps.runTaster);
-}
-
-export function platingCourseLabels(config: GrillConfig): string[] {
-  return config.platingCourses.map((spec) => {
-    if (spec.kind === "command") {
-      return spec.command;
-    }
-    if (spec.label?.trim()) {
-      return spec.label.trim();
-    }
-    const trimmed = spec.brief.trim();
-    if (trimmed.length <= 48) {
-      return `taster: ${trimmed}`;
-    }
-    return `taster: ${trimmed.slice(0, 45)}…`;
-  });
 }
 
 export function buildCoursesFromConfig(

@@ -6,15 +6,8 @@ import {
   type CourseContext,
   type CourseResult,
 } from "./course.js";
+import { formatTasterLabel } from "./plating-labels.js";
 import { parseTasteVerdict } from "./taster-verdict.js";
-
-function defaultTasterLabel(brief: string): string {
-  const trimmed = brief.trim();
-  if (trimmed.length <= 48) {
-    return `taster: ${trimmed}`;
-  }
-  return `taster: ${trimmed.slice(0, 45)}…`;
-}
 
 export class TasterCourse implements Course {
   readonly kind = "taster";
@@ -25,7 +18,7 @@ export class TasterCourse implements Course {
     label: string | undefined,
     private readonly runTaster: TasterRunner,
   ) {
-    this.label = label?.trim() ? label.trim() : defaultTasterLabel(brief);
+    this.label = label?.trim() ? label.trim() : formatTasterLabel(brief);
   }
 
   async execute(ctx: CourseContext): Promise<CourseResult> {

@@ -111,11 +111,14 @@ function runTestCommandOnce(config: GrillConfig, testCommand: string): TestResul
   return parseRunTestsChildOutput(stdout, stderr);
 }
 
-export async function runTests(config: GrillConfig): Promise<TestResult> {
+export async function runTests(
+  config: GrillConfig,
+  hooks?: AgentRunHooks,
+): Promise<TestResult> {
   const provider = createAgentProvider(config);
   return runTestPipeline(config, {
     runCommand: (testCommand) => runTestCommandOnce(config, testCommand),
-    runTaster: (prompt) => provider.runTaster(prompt),
+    runTaster: (prompt) => provider.runTaster(prompt, hooks),
   });
 }
 
@@ -400,7 +403,17 @@ async function runTestCycle(
     session.phase = "test";
     saveSession(harnessConfig, session);
     log(harnessConfig, session, formatPlatingStartLog(platingCourseLabels(harnessConfig)));
-    const testResult = await ports.runTests(parentPlatingConfig);
+    const platingResult = await runWithTransportRetry(
+      harnessConfig,
+      session,
+      "plating",
+      () => ports.runTests(parentPlatingConfig, hooks),
+    );
+    if (platingResult.status === "exhausted") {
+      escalateTransportExhaustion(harnessConfig, session, "plating");
+      return "stopped";
+    }
+    const testResult = platingResult.value;
     if (testResult.exitCode !== 0) {
       const failed = parseFailedCourseFromCombined(testResult.combined);
       if (failed) {

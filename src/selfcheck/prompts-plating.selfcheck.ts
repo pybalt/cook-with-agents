@@ -265,6 +265,24 @@ function runPromptsPlatingSelfcheck(): void {
     filledFix.includes("Plating failed on course 2/3: npm test"),
     "filled fix prompt should include plating failure line",
   );
+
+  const mixedConfig: GrillConfig = {
+    ...makeConfig(["npm run typecheck"]),
+    platingCourses: [
+      { kind: "command", command: "npm run typecheck" },
+      { kind: "taster", brief: "verify the feature works end-to-end" },
+    ],
+  };
+  const mixedVars = buildPlatingPipelineVars(mixedConfig);
+  assert(mixedVars.platingCourseCount === "2", "mixed config should count taster courses");
+  assert(
+    mixedVars.testCommandsList.includes("taster: verify the feature works end-to-end"),
+    "mixed config should list taster course label",
+  );
+  assert(
+    mixedVars.testCommandsList.includes("1. npm run typecheck"),
+    "mixed config should list command courses",
+  );
 }
 
 runPromptsPlatingSelfcheck();
