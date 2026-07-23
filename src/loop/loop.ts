@@ -26,6 +26,7 @@ import {
   readReviewBody,
   saveSession,
   completeCurrentPlanSlice,
+  completePlanWaveSteps,
   writeReview,
   setCurrentSessionId,
 } from "../kitchen/state.js";
@@ -415,9 +416,14 @@ async function runTestCycle(
     }
 
     if (verdict === "PASS" && testResult.exitCode === 0) {
-      completeCurrentPlanSlice(harnessConfig, session);
+      const waveStepIds = session.currentRankStepIds;
+      if (waveStepIds && waveStepIds.length > 0) {
+        session.sliceIndex = completePlanWaveSteps(harnessConfig, session, waveStepIds);
+      } else {
+        completeCurrentPlanSlice(harnessConfig, session);
+        session.sliceIndex += 1;
+      }
       accepted = true;
-      session.sliceIndex += 1;
       session.fixAttempts = 0;
       clearWidth1RankStep(session);
       log(harnessConfig, session, "chef says: send it — next course");

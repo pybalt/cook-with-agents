@@ -6,8 +6,10 @@ import { relative, resolve } from "node:path";
 import { selectReadyRank } from "../dag/index.js";
 import { parsePlanDag } from "../dag/index.js";
 import {
+  completePlanWaveSteps,
   initSession,
   pathFor,
+  readPlanMarkdown,
   saveSession,
   setCurrentRankStepIds,
 } from "../kitchen/state.js";
@@ -318,6 +320,59 @@ async function runMidRankResumeSelfcheck(): Promise<void> {
   });
 }
 
+async function runPostPlateWaveCompletionSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+
+    const createCook = (): CookPort => ({
+      async send() {
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const outcome = await runParallelImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      "implement wave",
+      deps,
+    );
+    if (outcome.type !== "implemented") {
+      throw new Error(`expected implemented, got ${outcome.type}`);
+    }
+    const waveStepIds = outcome.stepIds;
+    assert(waveStepIds.length === 2, "parallel wave should complete two steps");
+
+    const nextSliceIndex = completePlanWaveSteps(config, session, waveStepIds);
+    assert(nextSliceIndex === 3, `wave PASS should advance sliceIndex to 3, got ${nextSliceIndex}`);
+
+    const planAfterPass = readPlanMarkdown(config, session);
+    assert(planAfterPass.includes("- [x] Step 1:"), "left step should be marked complete after PASS");
+    assert(planAfterPass.includes("- [x] Step 2:"), "right step should be marked complete after PASS");
+    assert(planAfterPass.includes("- [ ] Step 3:"), "tail step should remain ready after wave PASS");
+
+    const nextWave = selectParallelReadyWave(planAfterPass, config.maxParallelSteps);
+    assert(nextWave.length === 1, "ready set after wave PASS should contain one step");
+    assert(nextWave[0]!.id === "tail", "tail should be the only ready step after left/right PASS");
+  });
+}
+
 async function runOrphanCleanupSelfcheck(): Promise<void> {
   await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
     const deps: RankParallelDeps = {
@@ -356,6 +411,7 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runDistinctChildPathsSelfcheck();
   await runSerializedMergeOrderSelfcheck();
   await runMidRankResumeSelfcheck();
+  await runPostPlateWaveCompletionSelfcheck();
   await runOrphanCleanupSelfcheck();
 }
 

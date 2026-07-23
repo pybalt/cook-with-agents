@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
+import { parsePlanDag } from "../dag/index.js";
 import type { GrillConfig, SessionState, Verdict } from "../types/types.js";
 import { redactSecrets, serializeSessionState } from "./secrets.js";
 
@@ -345,6 +346,25 @@ export function markPlanSliceComplete(
   return next;
 }
 
+export function markPlanSlicesComplete(
+  planMarkdown: string,
+  sliceIndices: readonly number[],
+  options?: { finalize?: boolean },
+): string {
+  let next = planMarkdown;
+  const unique = [...new Set(sliceIndices)].sort((a, b) => a - b);
+  for (const sliceIndex of unique) {
+    next = markPlanSliceComplete(next, sliceIndex);
+  }
+  if (options?.finalize) {
+    next = next.replace(
+      /## Current Step\s*\n[\s\S]*$/m,
+      "## Current Step\n\n(none — recipe complete)\n",
+    );
+  }
+  return next;
+}
+
 export function completeCurrentPlanSlice(
   config: GrillConfig,
   session: SessionState,
@@ -357,6 +377,31 @@ export function completeCurrentPlanSlice(
   if (after !== before) {
     writeFileSync(planPath, after);
   }
+}
+
+export function completePlanWaveSteps(
+  config: GrillConfig,
+  session: SessionState,
+  stepIds: readonly string[],
+  options?: { finalize?: boolean },
+): number {
+  const planPath = pathFor(config, session.sessionId, "PLAN.md");
+  if (!existsSync(planPath) || stepIds.length === 0) {
+    return session.sliceIndex + 1;
+  }
+  const before = readFileSync(planPath, "utf8");
+  const steps = parsePlanDag(before);
+  const indices = stepIds
+    .map((stepId) => steps.find((step) => step.id === stepId)?.index)
+    .filter((index): index is number => index !== undefined);
+  if (indices.length === 0) {
+    return session.sliceIndex + 1;
+  }
+  const after = markPlanSlicesComplete(before, indices, options);
+  if (after !== before) {
+    writeFileSync(planPath, after);
+  }
+  return Math.max(...indices) + 1;
 }
 
 export function readPlanMarkdown(config: GrillConfig, session: SessionState): string {
