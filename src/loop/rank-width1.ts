@@ -150,6 +150,13 @@ export async function runWidth1MergeChain(
     return handleMergeRollbackRank(harnessConfig, session, ctx, stepId, "child");
   }
   if (!mergeAuditPassed(childAudit)) {
+    appendRecoveryNotes(
+      session,
+      childAudit.parsed === false
+        ? `Merge audit unparseable verdict on child for step "${stepId}"; child worktree retained for fix-on-child`
+        : `Merge audit FIX on child for step "${stepId}"; child worktree retained for fix-on-child`,
+    );
+    setCurrentRankStep(session, stepId);
     saveSession(harnessConfig, session);
     return { type: "audit-fix", stepId, scope: "child" };
   }
