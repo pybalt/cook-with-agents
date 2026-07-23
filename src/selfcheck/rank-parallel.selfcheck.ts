@@ -29,6 +29,7 @@ import {
   openDishParentWorktree,
   removeOrphanRankChildren,
   runParallelContinueRank,
+  runParallelFixRank,
   runParallelImplementRank,
   runSerializedChildMerges,
   runWaveMergeChain,
@@ -539,6 +540,98 @@ async function runPartialWaveChildFixSelfcheck(): Promise<void> {
   }
 }
 
+async function runPartialWaveFixPlateCompletionSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+      mergeAudit: fixOnStepMergeAudit("right"),
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const left = ensureChildWorktree(ctx, "left", git);
+    const right = ensureChildWorktree(ctx, "right", git);
+    session.childWorktreePaths = { left: left.path, right: right.path };
+    setCurrentRankStepIds(session, ["left", "right"]);
+    saveSession(config, session);
+
+    const mergeOutcome = await runSerializedChildMerges(
+      sourceCheckout,
+      config,
+      session,
+      ["left", "right"],
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-fix",
+      `partial FIX: expected audit-fix, got ${mergeOutcome.type}`,
+    );
+
+    let cookCalls = 0;
+    const fixDeps: RankParallelDeps = {
+      ...deps,
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+    const createCook = (): CookPort => ({
+      async send() {
+        cookCalls += 1;
+        return "fixed";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const fixOutcome = await runParallelFixRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      "fix right",
+      fixDeps,
+    );
+    assert(fixOutcome.type === "implemented", `fix re-entry should pass, got ${fixOutcome.type}`);
+    assert(cookCalls === 1, "fix re-entry should cook only the failing step");
+    assert(
+      !!session.currentRankStepIds?.includes("left") &&
+        !!session.currentRankStepIds?.includes("right"),
+      "fix re-entry must preserve the full active wave until plating",
+    );
+
+    const waveStepIds = session.currentRankStepIds ?? [];
+    const nextSliceIndex = completePlanWaveSteps(config, session, waveStepIds);
+    assert(nextSliceIndex === 3, `wave PASS should advance sliceIndex to 3, got ${nextSliceIndex}`);
+
+    const planAfterPass = readPlanMarkdown(config, session);
+    assert(
+      planAfterPass.includes("- [x] Step 1:"),
+      "left step should be marked complete after partial-wave fix PASS",
+    );
+    assert(
+      planAfterPass.includes("- [x] Step 2:"),
+      "right step should be marked complete after partial-wave fix PASS",
+    );
+    assert(
+      planAfterPass.includes("- [ ] Step 3:"),
+      "tail step should remain ready after partial-wave fix PASS",
+    );
+
+    const nextWave = selectParallelReadyWave(planAfterPass, config.maxParallelSteps);
+    assert(nextWave.length === 1, "ready set after partial-wave fix PASS should contain one step");
+    assert(
+      nextWave[0]!.id === "tail",
+      "tail should be the only ready step after partial-wave fix PASS",
+    );
+  });
+}
+
 async function runPartialWaveRollbackSelfcheck(): Promise<void> {
   await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
     const deps: RankParallelDeps = {
@@ -749,6 +842,7 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runPostPlateWaveCompletionSelfcheck();
   await runOrphanCleanupSelfcheck();
   await runPartialWaveChildFixSelfcheck();
+  await runPartialWaveFixPlateCompletionSelfcheck();
   await runPartialWaveRollbackSelfcheck();
   await runPartialWaveParentFixSelfcheck();
   await runShutdownCancelParallelCooksSelfcheck();

@@ -589,7 +589,9 @@ async function runRankWave(
 
   const needingCook =
     logLabel === "fix"
-      ? [...waveStepIds]
+      ? session.currentRankId
+        ? [session.currentRankId]
+        : []
       : listStepsNeedingCook(session, waveStepIds);
   const cookResult = await runParallelCooks(
     sourceCheckout,
@@ -699,12 +701,15 @@ export async function runParallelFixRank(
   }
 
   session.phase = "rank";
-  setCurrentRankStepIds(session, [stepId]);
+  const waveStepIds = session.currentRankStepIds?.includes(stepId)
+    ? [...session.currentRankStepIds]
+    : [stepId];
+  setCurrentRankStep(session, stepId);
   return runRankWave(
     sourceCheckout,
     harnessConfig,
     session,
-    [stepId],
+    waveStepIds,
     createCook,
     fixPrompt,
     deps,
