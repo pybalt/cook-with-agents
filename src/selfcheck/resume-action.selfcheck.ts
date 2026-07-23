@@ -76,6 +76,18 @@ function runResumeActionSelfcheck(): void {
     "recovery should resume into replan without --force",
   );
 
+  const midRank = resolveResumeAction({
+    phase: "rank",
+    force: false,
+    failureMessage,
+    currentRankStepIds: ["alpha", "beta"],
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    midRank.type === "run" && midRank.entry === "continue-rank",
+    "rank phase with active wave should continue-rank",
+  );
+
   const blocked = formatResumeFailureMessage(
     "## Executor BLOCKED (implement)\n\nBLOCKED: missing API key",
     { lastVerdict: undefined, fixAttempts: 0, sliceIndex: 2 },

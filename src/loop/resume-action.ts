@@ -1,6 +1,6 @@
 import type { Phase, SessionState, Verdict } from "../types/types.js";
 
-export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child";
+export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child" | "continue-rank";
 
 export type ResumeAction =
   | { type: "exit"; exitCode: 0; message: string }
@@ -13,11 +13,29 @@ export interface ResumeInput {
   force: boolean;
   failureMessage: string;
   currentRankId?: string;
+  currentRankStepIds?: string[];
   childWorktreePaths?: Record<string, string>;
 }
 
+function hasActiveRankChildren(input: ResumeInput): boolean {
+  if (input.currentRankStepIds && input.currentRankStepIds.length > 0) {
+    return true;
+  }
+  if (input.currentRankId && input.childWorktreePaths?.[input.currentRankId]) {
+    return true;
+  }
+  return Object.keys(input.childWorktreePaths ?? {}).length > 0;
+}
+
 export function resolveResumeAction(input: ResumeInput): ResumeAction {
-  const { phase, force, failureMessage, currentRankId, childWorktreePaths } = input;
+  const {
+    phase,
+    force,
+    failureMessage,
+    currentRankId,
+    currentRankStepIds,
+    childWorktreePaths,
+  } = input;
 
   if (phase === "done") {
     return {
@@ -47,6 +65,13 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
 
   if (phase === "test" || phase === "review") {
     return { type: "run", entry: "test-cycle" };
+  }
+
+  if (
+    (phase === "rank" || phase === "implement" || phase === "merge-audit") &&
+    hasActiveRankChildren({ phase, force, failureMessage, currentRankId, currentRankStepIds, childWorktreePaths })
+  ) {
+    return { type: "run", entry: "continue-rank" };
   }
 
   return { type: "run", entry: "new-slice" };

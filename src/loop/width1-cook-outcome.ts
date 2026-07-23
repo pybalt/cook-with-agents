@@ -5,7 +5,7 @@ import {
   saveSession,
   writeReview,
 } from "../kitchen/state.js";
-import type { Width1CookOutcome } from "./rank-width1.js";
+import type { ParallelCookOutcome } from "./rank-parallel.js";
 import { escalateTransportExhaustion } from "./transport-retry.js";
 
 export type Width1CookHandle = "continue" | "stop" | "fix-on-child";
@@ -32,7 +32,7 @@ function writeCookBlockedReview(
 export function handleWidth1CookOutcome(
   config: GrillConfig,
   session: SessionState,
-  outcome: Width1CookOutcome,
+  outcome: ParallelCookOutcome,
   phase: "implement" | "fix",
 ): Width1CookHandle {
   switch (outcome.type) {
@@ -45,7 +45,7 @@ export function handleWidth1CookOutcome(
     case "no-ready-step":
       session.phase = "failed";
       saveSession(config, session);
-      log(config, session, "no ready plan step for width-1 rank");
+      log(config, session, "no ready plan step for rank wave");
       return "stop";
     case "merge-conflict":
     case "merge-recovery-failed":
@@ -80,7 +80,7 @@ export function handleWidth1CookOutcome(
     case "cancelled":
       appendRecoveryNotes(
         session,
-        `Width-1 ${phase} cancelled by shutdown before merge; child worktree retained for resume`,
+        `Rank ${phase} cancelled by shutdown before merge; child worktree retained for resume`,
       );
       session.phase = "recovery";
       saveSession(config, session);
@@ -90,7 +90,7 @@ export function handleWidth1CookOutcome(
       escalateTransportExhaustion(
         config,
         session,
-        `width-1 ${phase} on step ${outcome.stepId}`,
+        `rank ${phase} on step ${outcome.stepId}`,
       );
       return "stop";
     case "implemented":

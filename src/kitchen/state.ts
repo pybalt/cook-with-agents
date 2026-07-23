@@ -393,6 +393,22 @@ export function setCurrentRankStep(session: SessionState, stepId: string | undef
   session.currentRankId = stepId;
 }
 
+export function setCurrentRankStepIds(
+  session: SessionState,
+  stepIds: readonly string[] | undefined,
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.currentRankStepIds = undefined;
+    return;
+  }
+  session.currentRankStepIds = [...stepIds];
+}
+
+export function clearCurrentRankWave(session: SessionState): void {
+  session.currentRankStepIds = undefined;
+  session.currentRankId = undefined;
+}
+
 export function appendRecoveryNotes(session: SessionState, note: string): void {
   session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
 }
