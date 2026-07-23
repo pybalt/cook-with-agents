@@ -4,7 +4,9 @@ import { parsePlanDag, selectReadyRank, type PlanStep } from "../dag/index.js";
 import {
   appendRecoveryNotes,
   clearChildWorktreePath,
+  clearCookedRankSteps,
   clearCurrentRankWave,
+  clearMergedRankSteps,
   log,
   readPlanMarkdown,
   recordChildWorktreePath,
@@ -472,11 +474,13 @@ async function runCookSendInChild(
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    appendRecoveryNotes(
-      session,
-      `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
-    );
-    saveSession(harnessConfig, session);
+    await enqueueWorktreeOp(session.sessionId, async () => {
+      appendRecoveryNotes(
+        session,
+        `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
+      );
+      saveSession(harnessConfig, session);
+    });
     return { type: "cook-failed", stepId, detail };
   } finally {
     await childCook.close();
@@ -500,12 +504,14 @@ async function finalizeCookInChild(
     commitChildWorktreeIfDirty(childPath, stepId);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    appendRecoveryNotes(
-      session,
-      `Rank child commit failed for step "${stepId}": ${detail}`,
-    );
-    saveSession(harnessConfig, session);
-    return { type: "cook-failed", stepId, detail };
+    return enqueueWorktreeOp(session.sessionId, async () => {
+      appendRecoveryNotes(
+        session,
+        `Rank child commit failed for step "${stepId}": ${detail}`,
+      );
+      saveSession(harnessConfig, session);
+      return { type: "cook-failed" as const, stepId, detail };
+    });
   }
 
   return enqueueWorktreeOp(session.sessionId, async () => {
@@ -631,11 +637,13 @@ async function runParallelCooks(
       );
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      appendRecoveryNotes(
-        session,
-        `Rank child worktree ensure failed for step "${stepId}": ${detail}`,
-      );
-      saveSession(harnessConfig, session);
+      await enqueueWorktreeOp(session.sessionId, async () => {
+        appendRecoveryNotes(
+          session,
+          `Rank child worktree ensure failed for step "${stepId}": ${detail}`,
+        );
+        saveSession(harnessConfig, session);
+      });
       return { type: "early", outcome: { type: "cook-failed", stepId } };
     }
     if (deps.isShutdownRequested?.()) {
@@ -659,11 +667,13 @@ async function runParallelCooks(
         );
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        appendRecoveryNotes(
-          session,
-          `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
-        );
-        saveSession(harnessConfig, session);
+        await enqueueWorktreeOp(session.sessionId, async () => {
+          appendRecoveryNotes(
+            session,
+            `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
+          );
+          saveSession(harnessConfig, session);
+        });
         return { type: "cook-failed" as const, stepId, detail };
       }
     }),
@@ -769,8 +779,6 @@ export async function runParallelImplementRank(
   promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
-  await scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, deps);
-
   const planMarkdown = readPlanMarkdown(harnessConfig, session);
   const wave = selectParallelReadyWave(planMarkdown, harnessConfig.maxParallelSteps);
   if (wave.length === 0) {
@@ -780,6 +788,12 @@ export async function runParallelImplementRank(
   session.phase = "rank";
   session.sliceIndex = wave[0]!.index;
   const waveStepIds = wave.map((step) => step.id);
+
+  setCurrentRankStepIds(session, waveStepIds);
+  await scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, deps);
+  clearCookedRankSteps(session, waveStepIds);
+  clearMergedRankSteps(session, waveStepIds);
+  saveSession(harnessConfig, session);
 
   return runRankWave(
     sourceCheckout,

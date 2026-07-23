@@ -1223,6 +1223,86 @@ async function runRecoveryOrphanScrubSelfcheck(): Promise<void> {
   });
 }
 
+async function runParentFixRecoveryReimplementSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const worktrees = {
+      ensureParentWorktree: (ctx: Parameters<typeof ensureParentWorktree>[0]) =>
+        ensureParentWorktree(ctx, git),
+      ensureChildWorktree: (ctx: Parameters<typeof ensureChildWorktree>[0], stepId: string) =>
+        ensureChildWorktree(ctx, stepId, git),
+      mergeChildIntoParent: (ctx: Parameters<typeof mergeChildIntoParent>[0], stepId: string) =>
+        mergeChildIntoParent(ctx, stepId, git),
+      removeChildWorktree: (ctx: Parameters<typeof removeChildWorktree>[0], stepId: string) =>
+        removeChildWorktree(ctx, stepId, git),
+    };
+
+    const passDeps: RankParallelDeps = {
+      worktrees,
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+
+    const createCook = (): CookPort => ({
+      async send() {
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    openDishParentWorktree(sourceCheckout, config, session, passDeps);
+
+    const fixOutcome = await runParallelImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      (stepId) => `implement ${stepId}`,
+      {
+        ...passDeps,
+        mergeAudit: fixParentWaveMergeAudit(),
+      },
+    );
+    assert(
+      fixOutcome.type === "audit-fix",
+      `parent FIX recovery: expected audit-fix, got ${fixOutcome.type}`,
+    );
+    handleWidth1CookOutcome(config, session, fixOutcome, "implement");
+    assert(session.phase === "recovery", "parent FIX recovery: should move dish to recovery");
+
+    await scrubOrphanRankChildren(sourceCheckout, config, session, passDeps);
+    session.phase = "plan";
+    saveSession(config, session);
+
+    let cookCalls = 0;
+    const countingCook = (): CookPort => ({
+      async send() {
+        cookCalls += 1;
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const outcome = await runParallelImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      countingCook,
+      (stepId) => `implement ${stepId}`,
+      passDeps,
+    );
+
+    assert(
+      outcome.type === "implemented",
+      `parent FIX recovery replan should re-implement wave, got ${outcome.type}`,
+    );
+    assert(cookCalls === 2, "parent FIX recovery replan must re-cook the ready wave");
+  });
+}
+
 async function runRankParallelSelfcheck(): Promise<void> {
   runLoopKitchenSdkImportBoundary();
   runWaveCapSelfcheck();
@@ -1241,6 +1321,7 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runPartialWaveFixPlateCompletionSelfcheck();
   await runPartialWaveRollbackSelfcheck();
   await runPartialWaveParentFixSelfcheck();
+  await runParentFixRecoveryReimplementSelfcheck();
   await runShutdownCancelParallelCooksSelfcheck();
 }
 
