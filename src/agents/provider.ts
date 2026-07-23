@@ -4,6 +4,8 @@ export interface ChefRunner {
   run(prompt: string, hooks?: AgentRunHooks): Promise<string>;
 }
 
+export type TasterRunner = (prompt: string, hooks?: AgentRunHooks) => Promise<string>;
+
 export interface CookSessionPort {
   readonly sessionId?: string;
   send(prompt: string): Promise<string>;
@@ -19,5 +21,6 @@ export interface CreateCookSessionParams {
 
 export interface AgentProvider {
   runChef(prompt: string, hooks?: AgentRunHooks): Promise<string>;
+  runTaster(prompt: string, hooks?: AgentRunHooks): Promise<string>;
   createCookSession(params: CreateCookSessionParams): CookSessionPort;
 }

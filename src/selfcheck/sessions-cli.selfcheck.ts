@@ -34,8 +34,11 @@ function makeConfig(cwd: string): GrillConfig {
     kitchenDir: ".kitchen-sessions-selfcheck",
     testCommand: "true",
     testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
+    maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 10,
@@ -69,13 +72,28 @@ function runSessionsCliSelfcheck(): void {
     touchDish(
       config,
       DISH_A,
-      { sessionId: DISH_A, phase: "test", lastVerdict: "FAIL", sliceIndex: 1, iteration: 2 },
+      {
+        sessionId: DISH_A,
+        phase: "test",
+        lastVerdict: "FAIL",
+        sliceIndex: 1,
+        iteration: 2,
+        parentWorktreePath: `${config.kitchenDir}/dishes/${DISH_A}/trees/parent`,
+        currentRankId: "types",
+      },
       mtime,
     );
     touchDish(
       config,
       DISH_B,
-      { sessionId: DISH_B, phase: "done", lastVerdict: "DONE", sliceIndex: 3, iteration: 4 },
+      {
+        sessionId: DISH_B,
+        phase: "done",
+        lastVerdict: "DONE",
+        sliceIndex: 3,
+        iteration: 4,
+        serviceSummaryPath: `${config.kitchenDir}/dishes/${DISH_B}/SUMMARY.md`,
+      },
       mtime + 1000,
     );
     writeCurrentSessionId(config, DISH_B);
@@ -91,6 +109,9 @@ function runSessionsCliSelfcheck(): void {
     assert(formatted.includes("* "), "CURRENT dish should be marked with *");
     assert(formatted.includes("phase=test"), "dishes list should include phase");
     assert(formatted.includes("lastVerdict=FAIL"), "dishes list should include lastVerdict");
+    assert(formatted.includes("parent="), "dishes list should include parent path when present");
+    assert(formatted.includes("rank=types"), "dishes list should include rank id when present");
+    assert(formatted.includes("summary="), "dishes list should include summary path when present");
     assert(!formatted.includes("no sessions"), "dishes list must not use sessions empty copy");
 
     const status: DishStatusSummary = {
@@ -99,6 +120,10 @@ function runSessionsCliSelfcheck(): void {
       sliceIndex: 3,
       lastVerdict: "DONE",
       iteration: 4,
+      parentWorktreePath: `${config.kitchenDir}/dishes/${DISH_B}/trees/parent`,
+      serviceSummaryPath: `${config.kitchenDir}/dishes/${DISH_B}/SUMMARY.md`,
+      currentRankId: "handoff",
+      currentRankStepIds: ["handoff", "docs"],
       specPath: `${config.kitchenDir}/dishes/${DISH_B}/SPEC.md`,
       planPath: `${config.kitchenDir}/dishes/${DISH_B}/PLAN.md`,
       reviewPath: `${config.kitchenDir}/dishes/${DISH_B}/REVIEW.md`,
@@ -109,6 +134,10 @@ function runSessionsCliSelfcheck(): void {
     assert(statusText.includes("phase=done"), "status should include phase");
     assert(statusText.includes("sliceIndex=3"), "status should include sliceIndex");
     assert(statusText.includes("lastVerdict=DONE"), "status should include lastVerdict");
+    assert(statusText.includes("parentWorktreePath="), "status should include parent path when present");
+    assert(statusText.includes("currentRankId=handoff"), "status should include current rank id when present");
+    assert(statusText.includes("currentRankStepIds=handoff,docs"), "status should include rank step ids when present");
+    assert(statusText.includes("serviceSummaryPath="), "status should include summary path when present");
     assert(statusText.includes("sessionJson="), "status should include session path");
     assert(statusText.includes("/dishes/"), "status paths should use dishes layout");
     assert(!statusText.includes("session="), "status should use dish= not session=");

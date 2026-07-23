@@ -26,6 +26,9 @@ function runHelpSelfcheck(): void {
   assertContains(help, "cook --resume [dishId]", "usage resume");
   assertContains(help, "cook dishes", "usage dishes");
   assertContains(help, "cook status", "usage status");
+  assertContains(help, "cook wait [dishId]", "usage wait");
+  assertContains(help, "cook integrate [dishId]", "usage integrate");
+  assertContains(help, "--max-parallel-steps", "max parallel steps flag");
   assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
   assertContains(help, "--dry-run", "dry-run flag");
 
@@ -35,6 +38,12 @@ function runHelpSelfcheck(): void {
   assertContains(help, "redirects", "forbid redirects");
   assertContains(help, "env prefixes", "forbid env prefixes");
   assertContains(help, "Repeat --test", "repeatable --test");
+  assertContains(help, "preserve", "cli --test preserve tasters");
+  assertContains(help, "config taster courses", "cli --test preserve tasters detail");
+  assertContains(help, "platingCourses", "platingCourses config key");
+  assertContains(help, '"kind": "taster"', "taster course schema");
+  assertContains(help, '"brief": "<verify-only brief>"', "taster brief schema");
+  assertContains(help, "keeps config taster entries", "cli --test keeps tasters");
   assertContains(help, "testCommands", "config testCommands");
   assertContains(help, "npm run typecheck", "example npm run typecheck");
   assertContains(help, "--test npm test", "multi-test example");
@@ -91,6 +100,7 @@ function runHelpSelfcheck(): void {
   assertNotContains(exampleConfig, '"executor"', "example config legacy executor key");
   assertNotContains(exampleConfig, '"harnessDir"', "example config legacy harnessDir key");
   assertContains(exampleConfig, '"testCommands"', "example config testCommands key");
+  assertContains(exampleConfig, '"maxParallelSteps"', "example config maxParallelSteps key");
   assertContains(exampleConfig, "shell: false", "example config shell false");
   assertContains(exampleConfig, "tokenized without a shell", "example config tokenization");
   assertContains(exampleConfig, "&&", "example config forbid &&");

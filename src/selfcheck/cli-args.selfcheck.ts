@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadConfig, parseArgs, resolveTestCommands } from "../config/config.js";
@@ -258,6 +259,93 @@ function runCliArgsSelfcheck(): void {
     rmSync(loneFileDir, { recursive: true, force: true });
   }
 
+  const tasterDir = mkdtempSync(join(tmpdir(), "cook-plating-taster-selfcheck-"));
+  try {
+    writeFileSync(
+      join(tasterDir, "cook.config.json"),
+      JSON.stringify({
+        testCommands: ["npm run lint"],
+        platingCourses: [
+          { kind: "command", command: "npm run lint" },
+          { kind: "taster", brief: "verify exports", label: "exports taster" },
+        ],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    const tasterCfg = loadConfig(["spec", "--cwd", tasterDir]);
+    assert(
+      tasterCfg.platingCourses.length === 2 && tasterCfg.platingCourses[1]?.kind === "taster",
+      "file platingCourses should load taster entries",
+    );
+
+    const cliWithTasterCfg = loadConfig([
+      "spec",
+      "--cwd",
+      tasterDir,
+      "--test",
+      "npm",
+      "run",
+      "typecheck",
+    ]);
+    assert(
+      cliWithTasterCfg.platingCourses.length === 2 &&
+        cliWithTasterCfg.platingCourses[0]?.kind === "command" &&
+        cliWithTasterCfg.platingCourses[0].command === "npm run typecheck" &&
+        cliWithTasterCfg.platingCourses[1]?.kind === "taster",
+      "CLI --test should override command courses and preserve tasters",
+    );
+  } finally {
+    rmSync(tasterDir, { recursive: true, force: true });
+  }
+
+  const unknownKindDir = mkdtempSync(join(tmpdir(), "cook-plating-unknown-kind-"));
+  try {
+    writeFileSync(
+      join(unknownKindDir, "cook.config.json"),
+      JSON.stringify({
+        platingCourses: [{ kind: "browser", command: "playwright test" }],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    let unknownKindThrew = false;
+    try {
+      loadConfig(["spec", "--cwd", unknownKindDir]);
+    } catch (err) {
+      unknownKindThrew = true;
+      assert(
+        err instanceof Error && err.message.includes('unknown kind "browser"'),
+        "unknown platingCourses kind should throw",
+      );
+    }
+    assert(unknownKindThrew, "unknown platingCourses kind should throw");
+  } finally {
+    rmSync(unknownKindDir, { recursive: true, force: true });
+  }
+
+  const emptyBriefDir = mkdtempSync(join(tmpdir(), "cook-plating-empty-brief-"));
+  try {
+    writeFileSync(
+      join(emptyBriefDir, "cook.config.json"),
+      JSON.stringify({
+        platingCourses: [{ kind: "taster", brief: "   " }],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    let emptyBriefThrew = false;
+    try {
+      loadConfig(["spec", "--cwd", emptyBriefDir]);
+    } catch (err) {
+      emptyBriefThrew = true;
+      assert(
+        err instanceof Error && err.message.includes("taster course requires non-empty brief"),
+        "empty taster brief should throw",
+      );
+    }
+    assert(emptyBriefThrew, "empty taster brief should throw");
+  } finally {
+    rmSync(emptyBriefDir, { recursive: true, force: true });
+  }
+
   const dishesCmd = parseArgs(["dishes"]);
   assert(dishesCmd.command === "dishes", "dishes should be parsed as command");
   assert(dishesCmd.spec === "", "dishes command should not populate spec");
@@ -293,6 +381,106 @@ function runCliArgsSelfcheck(): void {
     lockErr.message === "kitchen already has a service in progress (pid 4242)",
     "lock busy message should use kitchen voice",
   );
+
+  const waitCmd = parseArgs(["wait", "20260101T000000Z-aaaa"]);
+  assert(waitCmd.command === "wait", "wait should be parsed as command");
+  assert(
+    waitCmd.dishId === "20260101T000000Z-aaaa",
+    "wait should capture optional dish id",
+  );
+
+  const integrateCmd = parseArgs(["integrate"]);
+  assert(integrateCmd.command === "integrate", "integrate should be parsed as command");
+  assert(integrateCmd.dishId === undefined, "integrate without id should leave dishId unset");
+
+  const maxParallel = parseArgs(["spec", "--max-parallel-steps", "8"]);
+  assert(maxParallel.maxParallelSteps === 8, "--max-parallel-steps should parse value");
+
+  const maxParallelDefaultDir = mkdtempSync(join(tmpdir(), "cook-max-parallel-default-"));
+  try {
+    process.env.CURSOR_API_KEY = "test-key";
+    const defaultParallel = loadConfig(["spec", "--cwd", maxParallelDefaultDir]);
+    assert(
+      defaultParallel.maxParallelSteps === 4,
+      `default maxParallelSteps should be 4, got ${defaultParallel.maxParallelSteps}`,
+    );
+  } finally {
+    rmSync(maxParallelDefaultDir, { recursive: true, force: true });
+  }
+
+  const maxParallelFileDir = mkdtempSync(join(tmpdir(), "cook-max-parallel-file-"));
+  try {
+    writeFileSync(
+      join(maxParallelFileDir, "cook.config.json"),
+      JSON.stringify({ maxParallelSteps: 6 }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    const fileParallel = loadConfig(["spec", "--cwd", maxParallelFileDir]);
+    assert(
+      fileParallel.maxParallelSteps === 6,
+      "file maxParallelSteps should load from cook.config.json",
+    );
+  } finally {
+    rmSync(maxParallelFileDir, { recursive: true, force: true });
+  }
+
+  const invalidParallelDir = mkdtempSync(join(tmpdir(), "cook-max-parallel-invalid-"));
+  try {
+    writeFileSync(
+      join(invalidParallelDir, "cook.config.json"),
+      JSON.stringify({ maxParallelSteps: 0 }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    let threw = false;
+    try {
+      loadConfig(["spec", "--cwd", invalidParallelDir]);
+    } catch (err) {
+      threw = true;
+      assert(
+        err instanceof Error && err.message.includes("maxParallelSteps must be an integer >= 1"),
+        "invalid file maxParallelSteps should throw before loop",
+      );
+    }
+    assert(threw, "invalid file maxParallelSteps should throw");
+  } finally {
+    rmSync(invalidParallelDir, { recursive: true, force: true });
+  }
+
+  let cliInvalidThrew = false;
+  try {
+    process.env.CURSOR_API_KEY = "test-key";
+    loadConfig(["spec", "--max-parallel-steps", "0"]);
+  } catch (err) {
+    cliInvalidThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--max-parallel-steps maxParallelSteps"),
+      "invalid CLI maxParallelSteps should throw with flag source",
+    );
+  }
+  assert(cliInvalidThrew, "invalid CLI maxParallelSteps should throw");
+
+  const emptyCwd = mkdtempSync(join(tmpdir(), "cli-args-wait-integrate-"));
+  try {
+    for (const command of ["wait", "integrate"] as const) {
+      const result = spawnSync(
+        process.execPath,
+        [resolve(process.cwd(), "dist/cli.js"), command, "--cwd", emptyCwd],
+        { encoding: "utf8" },
+      );
+      assert(result.status === 1, `cook ${command} should exit 1 without CURRENT dish`);
+      const output = `${result.stderr ?? ""}${result.stdout ?? ""}`;
+      assert(
+        !output.includes(`cook ${command} is not implemented yet`),
+        `cook ${command} must not print not-implemented stub`,
+      );
+      assert(
+        output.includes("No dish id") || output.includes("CURRENT"),
+        `cook ${command} should report missing dish resolution`,
+      );
+    }
+  } finally {
+    rmSync(emptyCwd, { recursive: true, force: true });
+  }
 }
 
 runCliArgsSelfcheck();

@@ -28,7 +28,7 @@ export interface LoopPorts {
     hooks?: AgentRunHooks,
   ) => Promise<string>;
   createCook: (params: CreateCookParams) => CookPort;
-  runTests: (config: GrillConfig) => TestResult;
+  runTests: (config: GrillConfig, hooks?: AgentRunHooks) => Promise<TestResult>;
   acquireHarnessLock: (config: GrillConfig) => HarnessLock;
   installSignalHandlers: (callbacks: SignalShutdownCallbacks) => () => void;
 }

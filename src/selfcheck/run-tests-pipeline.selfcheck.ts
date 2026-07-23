@@ -14,11 +14,11 @@ function assert(condition: boolean, message: string): void {
   }
 }
 
-function runTestsPipelineSelfcheck(): void {
+async function runTestsPipelineSelfcheck(): Promise<void> {
   const commands = ["npm run typecheck", "npm test", "npm run lint"];
   const runs: string[] = [];
 
-  const result = aggregatePipelineTestResult(commands, (command) => {
+  const result = await aggregatePipelineTestResult(commands, (command) => {
     runs.push(command);
     if (command === "npm run typecheck") {
       return { exitCode: 0, stdout: "typecheck ok", stderr: "", combined: "typecheck ok" };
@@ -49,7 +49,7 @@ function runTestsPipelineSelfcheck(): void {
     "failure log should use course index and command",
   );
 
-  const allPass = aggregatePipelineTestResult(commands, () => ({
+  const allPass = await aggregatePipelineTestResult(commands, () => ({
     exitCode: 0,
     stdout: "ok",
     stderr: "",
@@ -97,4 +97,4 @@ function runTestsPipelineSelfcheck(): void {
   assert(truncated.includes("truncated for chef review"), "truncated combined should document truncation");
 }
 
-runTestsPipelineSelfcheck();
+await runTestsPipelineSelfcheck();

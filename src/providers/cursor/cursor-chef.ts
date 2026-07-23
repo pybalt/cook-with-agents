@@ -3,7 +3,11 @@ import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { AgentRunHooks } from "../../agents/hooks.js";
 import { modelLabel, recordUsage } from "./cursor-shared.js";
-import { toChefStartupFatalError } from "./cursor-errors.js";
+import {
+  classifyProviderError,
+  toChefStartupFatalError,
+  toRecoverableSessionError,
+} from "./cursor-errors.js";
 
 export async function runCursorChef(
   config: GrillConfig,
@@ -23,6 +27,9 @@ export async function runCursorChef(
     recordUsage(config, "chef", result, hooks);
     return result.result ?? "";
   } catch (err) {
+    if (classifyProviderError(err) === "recoverable") {
+      throw toRecoverableSessionError(err);
+    }
     throw toChefStartupFatalError(err);
   }
 }

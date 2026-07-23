@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
+import { parsePlanDag } from "../dag/index.js";
 import type { GrillConfig, SessionState, Verdict } from "../types/types.js";
 import { redactSecrets, serializeSessionState } from "./secrets.js";
 
@@ -149,6 +150,9 @@ export interface SessionSummary {
   mtimeMs: number;
   phase?: SessionState["phase"];
   lastVerdict?: SessionState["lastVerdict"];
+  parentWorktreePath?: string;
+  serviceSummaryPath?: string;
+  currentRankId?: string;
   isCurrent: boolean;
 }
 
@@ -158,16 +162,25 @@ export function listSessionSummaries(config: GrillConfig): SessionSummary[] {
     const sessionPath = join(entry.path, "session.json");
     let phase: SessionState["phase"] | undefined;
     let lastVerdict: SessionState["lastVerdict"] | undefined;
+    let parentWorktreePath: string | undefined;
+    let serviceSummaryPath: string | undefined;
+    let currentRankId: string | undefined;
     if (existsSync(sessionPath)) {
       const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
       phase = state.phase;
       lastVerdict = state.lastVerdict;
+      parentWorktreePath = state.parentWorktreePath;
+      serviceSummaryPath = state.serviceSummaryPath;
+      currentRankId = state.currentRankId;
     }
     return {
       id: entry.id,
       mtimeMs: entry.mtimeMs,
       phase,
       lastVerdict,
+      parentWorktreePath,
+      serviceSummaryPath,
+      currentRankId,
       isCurrent: entry.id === currentId,
     };
   });
@@ -248,9 +261,8 @@ export function pruneSessions(
   return deleted;
 }
 
-export function loadSession(config: GrillConfig): SessionState | null {
-  const sessionId = readCurrentSessionId(config);
-  if (!sessionId) return null;
+export function loadSessionById(config: GrillConfig, sessionId: string): SessionState | null {
+  assertSafeSessionId(sessionId);
   const sessionPath = pathFor(config, sessionId, "session.json");
   if (!existsSync(sessionPath)) return null;
   const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
@@ -260,6 +272,20 @@ export function loadSession(config: GrillConfig): SessionState | null {
     assertSafeSessionId(state.sessionId);
   }
   return state;
+}
+
+export function resolveDishId(config: GrillConfig, dishId?: string): string | null {
+  if (dishId) {
+    assertSafeSessionId(dishId);
+    return dishId;
+  }
+  return readCurrentSessionId(config);
+}
+
+export function loadSession(config: GrillConfig): SessionState | null {
+  const sessionId = readCurrentSessionId(config);
+  if (!sessionId) return null;
+  return loadSessionById(config, sessionId);
 }
 
 export function saveSession(config: GrillConfig, session: SessionState): void {
@@ -288,6 +314,7 @@ export function initSession(config: GrillConfig, spec: string): SessionState {
     iteration: 0,
     sliceIndex: 0,
     fixAttempts: 0,
+    sourceCheckoutPath: resolve(config.cwd),
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -345,6 +372,25 @@ export function markPlanSliceComplete(
   return next;
 }
 
+export function markPlanSlicesComplete(
+  planMarkdown: string,
+  sliceIndices: readonly number[],
+  options?: { finalize?: boolean },
+): string {
+  let next = planMarkdown;
+  const unique = [...new Set(sliceIndices)].sort((a, b) => a - b);
+  for (const sliceIndex of unique) {
+    next = markPlanSliceComplete(next, sliceIndex);
+  }
+  if (options?.finalize) {
+    next = next.replace(
+      /## Current Step\s*\n[\s\S]*$/m,
+      "## Current Step\n\n(none — recipe complete)\n",
+    );
+  }
+  return next;
+}
+
 export function completeCurrentPlanSlice(
   config: GrillConfig,
   session: SessionState,
@@ -357,6 +403,185 @@ export function completeCurrentPlanSlice(
   if (after !== before) {
     writeFileSync(planPath, after);
   }
+}
+
+export function completePlanWaveSteps(
+  config: GrillConfig,
+  session: SessionState,
+  stepIds: readonly string[],
+  options?: { finalize?: boolean },
+): number {
+  const planPath = pathFor(config, session.sessionId, "PLAN.md");
+  if (!existsSync(planPath) || stepIds.length === 0) {
+    return session.sliceIndex + 1;
+  }
+  const before = readFileSync(planPath, "utf8");
+  const steps = parsePlanDag(before);
+  const indices = stepIds
+    .map((stepId) => steps.find((step) => step.id === stepId)?.index)
+    .filter((index): index is number => index !== undefined);
+  if (indices.length === 0) {
+    return session.sliceIndex + 1;
+  }
+  const after = markPlanSlicesComplete(before, indices, options);
+  if (after !== before) {
+    writeFileSync(planPath, after);
+  }
+  return Math.max(...indices) + 1;
+}
+
+export function readPlanMarkdown(config: GrillConfig, session: SessionState): string {
+  const planPath = pathFor(config, session.sessionId, "PLAN.md");
+  if (!existsSync(planPath)) {
+    return "";
+  }
+  return readFileSync(planPath, "utf8");
+}
+
+export function setParentWorktreePath(session: SessionState, path: string): void {
+  session.parentWorktreePath = path;
+}
+
+export function recordChildWorktreePath(
+  session: SessionState,
+  stepId: string,
+  path: string,
+): void {
+  const existing = session.childWorktreePaths ?? {};
+  session.childWorktreePaths = { ...existing, [stepId]: path };
+}
+
+export function clearChildWorktreePath(session: SessionState, stepId: string): void {
+  if (!session.childWorktreePaths?.[stepId]) {
+    return;
+  }
+  const next = { ...session.childWorktreePaths };
+  delete next[stepId];
+  session.childWorktreePaths = Object.keys(next).length > 0 ? next : undefined;
+}
+
+export function recordCookedRankStep(session: SessionState, stepId: string): void {
+  const existing = session.cookedRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.cookedRankStepIds = [...existing, stepId];
+}
+
+export function clearCookedRankStep(session: SessionState, stepId: string): void {
+  if (!session.cookedRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.cookedRankStepIds.filter((id) => id !== stepId);
+  session.cookedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearCookedRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.cookedRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.cookedRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.cookedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function recordMergedRankStep(session: SessionState, stepId: string): void {
+  const existing = session.mergedRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.mergedRankStepIds = [...existing, stepId];
+}
+
+export function clearMergedRankStep(session: SessionState, stepId: string): void {
+  if (!session.mergedRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.mergedRankStepIds.filter((id) => id !== stepId);
+  session.mergedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearMergedRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.mergedRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.mergedRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.mergedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function recordExecutorAgentId(
+  session: SessionState,
+  stepId: string,
+  agentId: string,
+): void {
+  const existing = session.executorAgentIds ?? {};
+  session.executorAgentIds = { ...existing, [stepId]: agentId };
+}
+
+export function resolveExecutorAgentId(
+  session: SessionState,
+  stepId: string,
+  persistExecutorSession: boolean,
+): string | undefined {
+  if (!persistExecutorSession) {
+    return undefined;
+  }
+  if (session.executorAgentIds?.[stepId]) {
+    return session.executorAgentIds[stepId];
+  }
+  if (session.currentRankId === stepId && session.executorAgentId) {
+    return session.executorAgentId;
+  }
+  return undefined;
+}
+
+export function setCurrentRankStep(session: SessionState, stepId: string | undefined): void {
+  session.currentRankId = stepId;
+}
+
+export function setCurrentRankStepIds(
+  session: SessionState,
+  stepIds: readonly string[] | undefined,
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.currentRankStepIds = undefined;
+    return;
+  }
+  session.currentRankStepIds = [...stepIds];
+}
+
+export function clearCurrentRankWave(session: SessionState): void {
+  const waveIds =
+    session.currentRankStepIds ??
+    (session.currentRankId ? [session.currentRankId] : []);
+  clearCookedRankSteps(session, waveIds);
+  clearMergedRankSteps(session, waveIds);
+  session.currentRankStepIds = undefined;
+  session.currentRankId = undefined;
+}
+
+export function appendRecoveryNotes(session: SessionState, note: string): void {
+  session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
+}
+
+export function appendMergeAuditNotes(
+  session: SessionState,
+  label: string,
+  note: string,
+): void {
+  const entry = `[${label}]\n${note.trim()}`;
+  session.mergeAuditNotes = session.mergeAuditNotes
+    ? `${session.mergeAuditNotes}\n\n${entry}`
+    : entry;
 }
 
 export function formatLogLine(message: string, iso: string = new Date().toISOString()): string {

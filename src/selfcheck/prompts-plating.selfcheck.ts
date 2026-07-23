@@ -3,6 +3,8 @@ import {
   buildPlatingReviewVars,
   chefPlanPrompt,
   chefReviewPrompt,
+  chefMergeAuditChildPrompt,
+  chefMergeAuditParentPrompt,
   cookFixPrompt,
   cookImplementPrompt,
   fill,
@@ -24,8 +26,11 @@ function makeConfig(testCommands: string[]): GrillConfig {
     kitchenDir: ".kitchen",
     testCommand: testCommands[0] ?? "npm test",
     testCommands,
+    platingCourses: testCommands.map((command) => ({ kind: "command", command })),
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
+    maxParallelSteps: 4,
+    maxTransportRetries: 3,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 10,
@@ -63,6 +68,37 @@ function runPromptsPlatingSelfcheck(): void {
     "chef-review must not rely on lone testCommand placeholder",
   );
   assert(
+    chefMergeAuditChildPrompt.includes("MERGE: PASS"),
+    "child merge-audit prompt must define MERGE verdict tokens",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("Review only"),
+    "child merge-audit prompt must be review-only",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("{{childWorktreePath}}") &&
+      chefMergeAuditChildPrompt.includes("{{childBranch}}") &&
+      chefMergeAuditChildPrompt.includes("{{parentBranch}}"),
+    "child merge-audit prompt must receive child worktree path and branch names",
+  );
+  assert(
+    chefMergeAuditChildPrompt.includes("committed tip"),
+    "child merge-audit prompt must explain that only the committed branch tip merges",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("MERGE: ROLLBACK_RANK"),
+    "parent merge-audit prompt must define rollback verdict",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("{{stepId}}"),
+    "parent merge-audit prompt must include step id",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("{{parentWorktreePath}}") &&
+      chefMergeAuditParentPrompt.includes("{{parentBranch}}"),
+    "parent merge-audit prompt must receive parent worktree path and branch",
+  );
+  assert(
     !chefReviewPrompt.includes("{{testExitCode}}"),
     "chef-review must not duplicate exit code via testExitCode when platingFailure covers it",
   );
@@ -86,6 +122,32 @@ function runPromptsPlatingSelfcheck(): void {
   assert(
     chefPlanPrompt.includes("short real description"),
     "chef-plan must require funny name plus real description",
+  );
+  assert(
+    chefPlanPrompt.includes("(id: <stable-kebab-id>)") &&
+      chefPlanPrompt.includes("depends_on:"),
+    "chef-plan must require stable step ids and explicit depends_on",
+  );
+  assert(
+    chefPlanPrompt.includes("Maximize width") || chefPlanPrompt.includes("maximize parallelism"),
+    "chef-plan must instruct maximizing parallel steps",
+  );
+  assert(
+    chefPlanPrompt.includes("must not write the same files"),
+    "chef-plan must require file-scope isolation between parallel steps",
+  );
+
+  assert(
+    cookImplementPrompt.includes("child worktree"),
+    "cook-implement must state the child worktree context",
+  );
+  assert(
+    cookImplementPrompt.includes("git add -A"),
+    "cook-implement must instruct committing before finishing",
+  );
+  assert(
+    cookFixPrompt.includes("git add -A"),
+    "cook-fix must instruct committing before finishing",
   );
 
   assert(
@@ -222,11 +284,16 @@ function runPromptsPlatingSelfcheck(): void {
     specPath: ".kitchen/dishes/test/SPEC.md",
     planPath: ".kitchen/dishes/test/PLAN.md",
     reviewPath: ".kitchen/dishes/test/REVIEW.md",
+    assignedStepLine: "Step 1: example (id: example)",
     ...pipelineVars,
   });
   assert(
     filledImplement.includes("2. npm test"),
     "filled implement prompt should list full plating pipeline",
+  );
+  assert(
+    filledImplement.includes("Step 1: example (id: example)"),
+    "filled implement prompt should include assigned step line",
   );
 
   const filledFix = fill(cookFixPrompt, {
@@ -238,6 +305,24 @@ function runPromptsPlatingSelfcheck(): void {
   assert(
     filledFix.includes("Plating failed on course 2/3: npm test"),
     "filled fix prompt should include plating failure line",
+  );
+
+  const mixedConfig: GrillConfig = {
+    ...makeConfig(["npm run typecheck"]),
+    platingCourses: [
+      { kind: "command", command: "npm run typecheck" },
+      { kind: "taster", brief: "verify the feature works end-to-end" },
+    ],
+  };
+  const mixedVars = buildPlatingPipelineVars(mixedConfig);
+  assert(mixedVars.platingCourseCount === "2", "mixed config should count taster courses");
+  assert(
+    mixedVars.testCommandsList.includes("taster: verify the feature works end-to-end"),
+    "mixed config should list taster course label",
+  );
+  assert(
+    mixedVars.testCommandsList.includes("1. npm run typecheck"),
+    "mixed config should list command courses",
   );
 }
 

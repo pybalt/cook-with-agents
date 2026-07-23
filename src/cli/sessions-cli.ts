@@ -12,6 +12,9 @@ export interface DishListRow {
   mtimeMs: number;
   phase?: string;
   lastVerdict?: string;
+  parentWorktreePath?: string;
+  serviceSummaryPath?: string;
+  currentRankId?: string;
   isCurrent: boolean;
 }
 
@@ -21,6 +24,10 @@ export interface DishStatusSummary {
   sliceIndex: number;
   lastVerdict?: SessionState["lastVerdict"];
   iteration: number;
+  parentWorktreePath?: string;
+  serviceSummaryPath?: string;
+  currentRankId?: string;
+  currentRankStepIds?: string[];
   specPath: string;
   planPath: string;
   reviewPath: string;
@@ -33,6 +40,9 @@ export function toDishListRows(summaries: SessionSummary[]): DishListRow[] {
     mtimeMs: summary.mtimeMs,
     phase: summary.phase,
     lastVerdict: summary.lastVerdict,
+    parentWorktreePath: summary.parentWorktreePath,
+    serviceSummaryPath: summary.serviceSummaryPath,
+    currentRankId: summary.currentRankId,
     isCurrent: summary.isCurrent,
   }));
 }
@@ -48,24 +58,54 @@ export function formatDishesList(rows: DishListRow[]): string {
       const phase = row.phase ?? "-";
       const verdict = row.lastVerdict ?? "-";
       const mtime = new Date(row.mtimeMs).toISOString();
-      return `${marker}${row.id}  mtime=${mtime}  phase=${phase}  lastVerdict=${verdict}`;
+      const parts = [
+        `${marker}${row.id}`,
+        `mtime=${mtime}`,
+        `phase=${phase}`,
+        `lastVerdict=${verdict}`,
+      ];
+      if (row.parentWorktreePath) {
+        parts.push(`parent=${row.parentWorktreePath}`);
+      }
+      if (row.currentRankId) {
+        parts.push(`rank=${row.currentRankId}`);
+      }
+      if (row.serviceSummaryPath) {
+        parts.push(`summary=${row.serviceSummaryPath}`);
+      }
+      return parts.join("  ");
     })
     .join("\n");
 }
 
 export function formatStatusSummary(summary: DishStatusSummary): string {
   const verdict = summary.lastVerdict ?? "-";
-  return [
+  const lines = [
     `dish=${summary.dishId}`,
     `phase=${summary.phase}`,
     `sliceIndex=${summary.sliceIndex}`,
     `lastVerdict=${verdict}`,
     `iteration=${summary.iteration}`,
+  ];
+  if (summary.parentWorktreePath) {
+    lines.push(`parentWorktreePath=${summary.parentWorktreePath}`);
+  }
+  if (summary.currentRankId) {
+    lines.push(`currentRankId=${summary.currentRankId}`);
+  }
+  if (summary.currentRankStepIds && summary.currentRankStepIds.length > 0) {
+    lines.push(`currentRankStepIds=${summary.currentRankStepIds.join(",")}`);
+  }
+  if (summary.serviceSummaryPath) {
+    lines.push(`serviceSummaryPath=${summary.serviceSummaryPath}`);
+  }
+  lines.push(
     `spec=${summary.specPath}`,
     `plan=${summary.planPath}`,
     `review=${summary.reviewPath}`,
     `sessionJson=${summary.sessionPath}`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export function buildStatusSummary(
@@ -79,6 +119,10 @@ export function buildStatusSummary(
     sliceIndex: session.sliceIndex,
     lastVerdict: session.lastVerdict,
     iteration: session.iteration,
+    parentWorktreePath: session.parentWorktreePath,
+    serviceSummaryPath: session.serviceSummaryPath,
+    currentRankId: session.currentRankId,
+    currentRankStepIds: session.currentRankStepIds,
     specPath: harnessRelativePath(config, dishId, "SPEC.md"),
     planPath: harnessRelativePath(config, dishId, "PLAN.md"),
     reviewPath: harnessRelativePath(config, dishId, "REVIEW.md"),
