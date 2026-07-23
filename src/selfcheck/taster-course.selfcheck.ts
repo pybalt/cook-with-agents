@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RecoverableSessionError } from "../agents/errors.js";
+import { ProviderFatalError, RecoverableSessionError } from "../agents/errors.js";
 import {
   applyCliTestCommandsToPlatingCourses,
   resolvePlatingCourses,
@@ -88,6 +88,17 @@ async function runTasterCourseSelfcheck(): Promise<void> {
     recoverablePropagated = err instanceof RecoverableSessionError;
   }
   assert(recoverablePropagated, "RecoverableSessionError must propagate from taster runner");
+
+  let fatalPropagated = false;
+  const fatalCourse = new TasterCourse("brief", "smoke", async () => {
+    throw new ProviderFatalError("invalid api key");
+  });
+  try {
+    await fatalCourse.execute({ cwd: process.cwd() });
+  } catch (err) {
+    fatalPropagated = err instanceof ProviderFatalError;
+  }
+  assert(fatalPropagated, "ProviderFatalError must propagate from taster runner");
 
   const executions: string[] = [];
   const pipeline = await runCoursePipeline(

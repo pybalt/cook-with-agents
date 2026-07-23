@@ -1,5 +1,4 @@
 import type { TasterRunner } from "../agents/provider.js";
-import { RecoverableSessionError } from "../agents/errors.js";
 import { buildTasterCoursePrompt } from "../prompts/prompts.js";
 import {
   type Course,
@@ -23,22 +22,7 @@ export class TasterCourse implements Course {
 
   async execute(ctx: CourseContext): Promise<CourseResult> {
     const prompt = buildTasterCoursePrompt(this.brief, ctx.cwd);
-    let output: string;
-    try {
-      output = await this.runTaster(prompt);
-    } catch (err) {
-      if (err instanceof RecoverableSessionError) {
-        throw err;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        pass: false,
-        exitCode: 1,
-        evidence: message,
-        stdout: "",
-        stderr: message,
-      };
-    }
+    const output = await this.runTaster(prompt);
 
     const verdict = parseTasteVerdict(output);
     if (verdict === "PASS") {

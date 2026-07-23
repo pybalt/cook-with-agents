@@ -38,6 +38,12 @@ function runHelpSelfcheck(): void {
   assertContains(help, "redirects", "forbid redirects");
   assertContains(help, "env prefixes", "forbid env prefixes");
   assertContains(help, "Repeat --test", "repeatable --test");
+  assertContains(help, "preserve", "cli --test preserve tasters");
+  assertContains(help, "config taster courses", "cli --test preserve tasters detail");
+  assertContains(help, "platingCourses", "platingCourses config key");
+  assertContains(help, '"kind": "taster"', "taster course schema");
+  assertContains(help, '"brief": "<verify-only brief>"', "taster brief schema");
+  assertContains(help, "keeps config taster entries", "cli --test keeps tasters");
   assertContains(help, "testCommands", "config testCommands");
   assertContains(help, "npm run typecheck", "example npm run typecheck");
   assertContains(help, "--test npm test", "multi-test example");

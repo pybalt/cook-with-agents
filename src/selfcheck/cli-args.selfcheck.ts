@@ -298,6 +298,54 @@ function runCliArgsSelfcheck(): void {
     rmSync(tasterDir, { recursive: true, force: true });
   }
 
+  const unknownKindDir = mkdtempSync(join(tmpdir(), "cook-plating-unknown-kind-"));
+  try {
+    writeFileSync(
+      join(unknownKindDir, "cook.config.json"),
+      JSON.stringify({
+        platingCourses: [{ kind: "browser", command: "playwright test" }],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    let unknownKindThrew = false;
+    try {
+      loadConfig(["spec", "--cwd", unknownKindDir]);
+    } catch (err) {
+      unknownKindThrew = true;
+      assert(
+        err instanceof Error && err.message.includes('unknown kind "browser"'),
+        "unknown platingCourses kind should throw",
+      );
+    }
+    assert(unknownKindThrew, "unknown platingCourses kind should throw");
+  } finally {
+    rmSync(unknownKindDir, { recursive: true, force: true });
+  }
+
+  const emptyBriefDir = mkdtempSync(join(tmpdir(), "cook-plating-empty-brief-"));
+  try {
+    writeFileSync(
+      join(emptyBriefDir, "cook.config.json"),
+      JSON.stringify({
+        platingCourses: [{ kind: "taster", brief: "   " }],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    let emptyBriefThrew = false;
+    try {
+      loadConfig(["spec", "--cwd", emptyBriefDir]);
+    } catch (err) {
+      emptyBriefThrew = true;
+      assert(
+        err instanceof Error && err.message.includes("taster course requires non-empty brief"),
+        "empty taster brief should throw",
+      );
+    }
+    assert(emptyBriefThrew, "empty taster brief should throw");
+  } finally {
+    rmSync(emptyBriefDir, { recursive: true, force: true });
+  }
+
   const dishesCmd = parseArgs(["dishes"]);
   assert(dishesCmd.command === "dishes", "dishes should be parsed as command");
   assert(dishesCmd.spec === "", "dishes command should not populate spec");
