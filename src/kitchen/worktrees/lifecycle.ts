@@ -1,0 +1,235 @@
+import { existsSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  createProcessGitRunner,
+  runGitBestEffort,
+  runGitOrThrow,
+  type GitRunner,
+} from "./git-runner.js";
+import {
+  assertPathInsideDishSession,
+  childBranchName,
+  childWorktreePath,
+  ensureTreesRootDir,
+  isRegisteredWorktreePath,
+  parentBranchName,
+  parentWorktreePath,
+  worktreeHasGitMarker,
+} from "./paths.js";
+import type {
+  ChildWorktreeRef,
+  ParentWorktreeRef,
+  RollbackRankChildrenResult,
+  WorktreeContext,
+} from "./types.js";
+import { WorktreeMergeConflictError, WorktreeMergeRecoveryError } from "./types.js";
+
+function resolveContext(ctx: WorktreeContext): WorktreeContext {
+  return {
+    sourceCheckout: resolve(ctx.sourceCheckout),
+    dishSessionDir: resolve(ctx.dishSessionDir),
+    sessionId: ctx.sessionId,
+  };
+}
+
+function listWorktrees(git: GitRunner, sourceCheckout: string): string {
+  return runGitOrThrow(git, sourceCheckout, ["worktree", "list", "--porcelain"]).stdout;
+}
+
+function pruneWorktrees(git: GitRunner, sourceCheckout: string): void {
+  runGitBestEffort(git, sourceCheckout, ["worktree", "prune"]);
+}
+
+function removeDirectoryIfPresent(path: string): void {
+  if (!existsSync(path)) {
+    return;
+  }
+  rmSync(path, { recursive: true, force: true });
+}
+
+function removeRegisteredWorktree(
+  git: GitRunner,
+  sourceCheckout: string,
+  worktreePath: string,
+): void {
+  const listed = listWorktrees(git, sourceCheckout);
+  if (!isRegisteredWorktreePath(listed, worktreePath)) {
+    removeDirectoryIfPresent(worktreePath);
+    pruneWorktrees(git, sourceCheckout);
+    return;
+  }
+  runGitBestEffort(git, sourceCheckout, ["worktree", "remove", "--force", worktreePath]);
+  removeDirectoryIfPresent(worktreePath);
+  pruneWorktrees(git, sourceCheckout);
+}
+
+function deleteBranchBestEffort(git: GitRunner, sourceCheckout: string, branch: string): void {
+  runGitBestEffort(git, sourceCheckout, ["branch", "-D", branch]);
+}
+
+function isWorktreeUsable(
+  git: GitRunner,
+  sourceCheckout: string,
+  worktreePath: string,
+): boolean {
+  const listed = listWorktrees(git, sourceCheckout);
+  return isRegisteredWorktreePath(listed, worktreePath) && worktreeHasGitMarker(worktreePath);
+}
+
+function healStaleWorktreeRegistration(
+  git: GitRunner,
+  sourceCheckout: string,
+  worktreePath: string,
+): void {
+  if (isWorktreeUsable(git, sourceCheckout, worktreePath)) {
+    return;
+  }
+  removeRegisteredWorktree(git, sourceCheckout, worktreePath);
+}
+
+function addWorktreeFromBranch(
+  git: GitRunner,
+  sourceCheckout: string,
+  worktreePath: string,
+  branch: string,
+): void {
+  const branchExists =
+    runGitBestEffort(git, sourceCheckout, ["show-ref", "--verify", `refs/heads/${branch}`])
+      .exitCode === 0;
+
+  if (branchExists) {
+    runGitOrThrow(git, sourceCheckout, ["worktree", "add", worktreePath, branch]);
+  } else {
+    runGitOrThrow(git, sourceCheckout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+  }
+}
+
+function assertParentWorktreeClean(git: GitRunner, parentPath: string): void {
+  const status = runGitOrThrow(git, parentPath, ["status", "--porcelain"]);
+  if (status.stdout.trim() !== "") {
+    throw new WorktreeMergeRecoveryError(parentPath, status.stdout);
+  }
+}
+
+function recoverParentAfterFailedMerge(
+  git: GitRunner,
+  parentPath: string,
+  abortDetail: string,
+): void {
+  const abortResult = runGitBestEffort(git, parentPath, ["merge", "--abort"]);
+  if (abortResult.exitCode !== 0) {
+    throw new WorktreeMergeRecoveryError(
+      parentPath,
+      abortResult.stderr.trim() || abortDetail,
+    );
+  }
+  assertParentWorktreeClean(git, parentPath);
+}
+
+export function ensureParentWorktree(
+  ctx: WorktreeContext,
+  git: GitRunner = createProcessGitRunner(),
+): ParentWorktreeRef {
+  const resolved = resolveContext(ctx);
+  assertPathInsideDishSession(resolved.dishSessionDir, resolved.dishSessionDir);
+  ensureTreesRootDir(resolved.dishSessionDir);
+
+  const path = parentWorktreePath(resolved.dishSessionDir);
+  const branch = parentBranchName(resolved.sessionId);
+
+  if (isWorktreeUsable(git, resolved.sourceCheckout, path)) {
+    return { path, branch };
+  }
+
+  healStaleWorktreeRegistration(git, resolved.sourceCheckout, path);
+  addWorktreeFromBranch(git, resolved.sourceCheckout, path, branch);
+
+  return { path, branch };
+}
+
+export function ensureChildWorktree(
+  ctx: WorktreeContext,
+  stepId: string,
+  git: GitRunner = createProcessGitRunner(),
+): ChildWorktreeRef {
+  const resolved = resolveContext(ctx);
+  const parent = ensureParentWorktree(resolved, git);
+  const path = childWorktreePath(resolved.dishSessionDir, stepId);
+  const branch = childBranchName(resolved.sessionId, stepId);
+
+  if (isWorktreeUsable(git, resolved.sourceCheckout, path)) {
+    return { stepId, path, branch };
+  }
+
+  healStaleWorktreeRegistration(git, resolved.sourceCheckout, path);
+
+  const branchExists =
+    runGitBestEffort(git, resolved.sourceCheckout, ["show-ref", "--verify", `refs/heads/${branch}`])
+      .exitCode === 0;
+
+  if (branchExists) {
+    runGitOrThrow(git, resolved.sourceCheckout, ["worktree", "add", path, branch]);
+  } else {
+    runGitOrThrow(git, resolved.sourceCheckout, [
+      "worktree",
+      "add",
+      "-b",
+      branch,
+      path,
+      parent.branch,
+    ]);
+  }
+
+  return { stepId, path, branch };
+}
+
+export function mergeChildIntoParent(
+  ctx: WorktreeContext,
+  stepId: string,
+  git: GitRunner = createProcessGitRunner(),
+): void {
+  const resolved = resolveContext(ctx);
+  const parent = ensureParentWorktree(resolved, git);
+  const child = ensureChildWorktree(resolved, stepId, git);
+
+  const mergeResult = runGitBestEffort(git, parent.path, ["merge", "--no-edit", child.branch]);
+  if (mergeResult.exitCode === 0) {
+    return;
+  }
+
+  recoverParentAfterFailedMerge(git, parent.path, mergeResult.stderr);
+  throw new WorktreeMergeConflictError(stepId, parent.path, child.branch);
+}
+
+export function removeChildWorktree(
+  ctx: WorktreeContext,
+  stepId: string,
+  git: GitRunner = createProcessGitRunner(),
+): void {
+  const resolved = resolveContext(ctx);
+  const path = childWorktreePath(resolved.dishSessionDir, stepId);
+  const branch = childBranchName(resolved.sessionId, stepId);
+
+  removeRegisteredWorktree(git, resolved.sourceCheckout, path);
+  deleteBranchBestEffort(git, resolved.sourceCheckout, branch);
+}
+
+export function rollbackRankChildren(
+  ctx: WorktreeContext,
+  stepIds: readonly string[],
+  git: GitRunner = createProcessGitRunner(),
+): RollbackRankChildrenResult {
+  const removedStepIds: string[] = [];
+  const failedStepIds: string[] = [];
+
+  for (const stepId of stepIds) {
+    try {
+      removeChildWorktree(ctx, stepId, git);
+      removedStepIds.push(stepId);
+    } catch {
+      failedStepIds.push(stepId);
+    }
+  }
+
+  return { removedStepIds, failedStepIds };
+}

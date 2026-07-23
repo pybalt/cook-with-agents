@@ -1,0 +1,104 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { getHelpText } from "../config/config.js";
+
+function assert(condition: boolean, message: string): void {
+  if (!condition) {
+    throw new Error(`help selfcheck failed: ${message}`);
+  }
+}
+
+function assertContains(text: string, needle: string, label: string): void {
+  assert(text.includes(needle), `${label}: help text must include ${JSON.stringify(needle)}`);
+}
+
+function assertNotContains(text: string, needle: string, label: string): void {
+  assert(!text.includes(needle), `${label}: text must not include ${JSON.stringify(needle)}`);
+}
+
+function runHelpSelfcheck(): void {
+  const help = getHelpText();
+  const gitignore = readFileSync(resolve(process.cwd(), ".gitignore"), "utf8");
+
+  assertContains(help, "cook-with-agents", "product name");
+  assertContains(help, "shipped provider: cursor", "shipped provider callout");
+  assertContains(help, 'cook "<spec>"', "usage spec");
+  assertContains(help, "cook --resume [dishId]", "usage resume");
+  assertContains(help, "cook dishes", "usage dishes");
+  assertContains(help, "cook status", "usage status");
+  assertContains(help, "cook wait [dishId]", "usage wait");
+  assertContains(help, "cook integrate [dishId]", "usage integrate");
+  assertContains(help, "--max-parallel-steps", "max parallel steps flag");
+  assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
+  assertContains(help, "--dry-run", "dry-run flag");
+
+  assertContains(help, "shell: false", "shell false");
+  assertContains(help, "&&", "forbid shell &&");
+  assertContains(help, "pipes", "forbid pipes");
+  assertContains(help, "redirects", "forbid redirects");
+  assertContains(help, "env prefixes", "forbid env prefixes");
+  assertContains(help, "Repeat --test", "repeatable --test");
+  assertContains(help, "testCommands", "config testCommands");
+  assertContains(help, "npm run typecheck", "example npm run typecheck");
+  assertContains(help, "--test npm test", "multi-test example");
+
+  assertContains(help, "cmd /c", "windows cmd recovery");
+  assertContains(help, ".cmd", "windows cmd shim");
+
+  assertContains(help, "--force", "force flag");
+  assertContains(help, "done", "resume done");
+  assertContains(help, "failed", "resume failed");
+
+  assertContains(help, "kitchen.lock", "kitchen lock path");
+  assertContains(help, ".kitchen/kitchen.lock", "kitchen lock under cwd");
+  assertNotContains(help, "grill.lock", "legacy grill lock path");
+  assertContains(help, "holder pid", "holder pid");
+
+  assertContains(help, "--resume [dishId]", "resume dish id");
+  assertContains(help, ".kitchen/CURRENT", "kitchen CURRENT pointer");
+  assertContains(help, ".kitchen/dishes", "kitchen dishes layout");
+  assertNotContains(help, ".grill/", "help must not reference .grill paths");
+
+  assertContains(help, "--chef", "chef model flag");
+  assertContains(help, "--cook", "cook model flag");
+  assertContains(help, "-H, --chef", "chef short flag");
+  assertContains(help, "-c, --cook", "cook short flag");
+
+  assertContains(help, "cook.config.json", "cook config filename");
+  assertContains(help, ".cook.config.json", "dot cook config filename");
+  assertContains(help, "kitchenDir (default .kitchen)", "kitchenDir default");
+  assertNotContains(help, "grill.config.json", "legacy grill config filename");
+  assertNotContains(help, "orchestrator", "legacy orchestrator key");
+  assertNotContains(help, "harnessDir", "legacy harnessDir key");
+
+  assertContains(help, "sessionTtlDays", "prune ttl key");
+  assertContains(help, "maxSessions", "max sessions key");
+  assertContains(help, "CURSOR_API_KEY", "api key env");
+  assertContains(help, "provider", "provider config key");
+  assertContains(help, "Only \"cursor\" is available today", "provider availability");
+
+  assertContains(gitignore, ".kitchen/", "gitignore kitchen dir");
+  assertContains(gitignore, "cook.config.json", "gitignore cook config");
+  assertContains(gitignore, ".env", "gitignore env file");
+
+  const exampleConfig = readFileSync(
+    resolve(process.cwd(), "cook.config.example.json"),
+    "utf8",
+  );
+  assertContains(exampleConfig, '"chef"', "example config chef key");
+  assertContains(exampleConfig, '"cook"', "example config cook key");
+  assertContains(exampleConfig, '"provider"', "example config provider key");
+  assertContains(exampleConfig, '"kitchenDir": ".kitchen"', "example config kitchenDir default");
+  assertContains(exampleConfig, "default .kitchen", "example config kitchenDir documented");
+  assertNotContains(exampleConfig, '"orchestrator"', "example config legacy orchestrator key");
+  assertNotContains(exampleConfig, '"executor"', "example config legacy executor key");
+  assertNotContains(exampleConfig, '"harnessDir"', "example config legacy harnessDir key");
+  assertContains(exampleConfig, '"testCommands"', "example config testCommands key");
+  assertContains(exampleConfig, '"maxParallelSteps"', "example config maxParallelSteps key");
+  assertContains(exampleConfig, "shell: false", "example config shell false");
+  assertContains(exampleConfig, "tokenized without a shell", "example config tokenization");
+  assertContains(exampleConfig, "&&", "example config forbid &&");
+  assertContains(exampleConfig, "cmd /c", "example config windows recovery");
+}
+
+runHelpSelfcheck();
