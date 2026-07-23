@@ -23,6 +23,8 @@ function runTypesStep1Selfcheck(): void {
   assertContains(typesSource, '"recovery"', "types.ts Phase recovery");
   assertContains(typesSource, "parentWorktreePath?: string", "types.ts SessionState parentWorktreePath");
   assertContains(typesSource, "childWorktreePaths?: Record<string, string>", "types.ts SessionState childWorktreePaths");
+  assertContains(typesSource, "cookedRankStepIds?: string[]", "types.ts SessionState cookedRankStepIds");
+  assertContains(typesSource, "executorAgentIds?: Record<string, string>", "types.ts SessionState executorAgentIds");
   assertContains(typesSource, "currentRankId?: string", "types.ts SessionState currentRankId");
   assertContains(typesSource, "mergeAuditNotes?: string", "types.ts SessionState mergeAuditNotes");
   assertContains(typesSource, "recoveryNotes?: string", "types.ts SessionState recoveryNotes");

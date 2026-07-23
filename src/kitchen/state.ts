@@ -427,11 +427,68 @@ export function recordChildWorktreePath(
 
 export function clearChildWorktreePath(session: SessionState, stepId: string): void {
   if (!session.childWorktreePaths?.[stepId]) {
+    clearCookedRankStep(session, stepId);
     return;
   }
   const next = { ...session.childWorktreePaths };
   delete next[stepId];
   session.childWorktreePaths = Object.keys(next).length > 0 ? next : undefined;
+  clearCookedRankStep(session, stepId);
+}
+
+export function recordCookedRankStep(session: SessionState, stepId: string): void {
+  const existing = session.cookedRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.cookedRankStepIds = [...existing, stepId];
+}
+
+export function clearCookedRankStep(session: SessionState, stepId: string): void {
+  if (!session.cookedRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.cookedRankStepIds.filter((id) => id !== stepId);
+  session.cookedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearCookedRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.cookedRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.cookedRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.cookedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function recordExecutorAgentId(
+  session: SessionState,
+  stepId: string,
+  agentId: string,
+): void {
+  const existing = session.executorAgentIds ?? {};
+  session.executorAgentIds = { ...existing, [stepId]: agentId };
+}
+
+export function resolveExecutorAgentId(
+  session: SessionState,
+  stepId: string,
+  persistExecutorSession: boolean,
+): string | undefined {
+  if (!persistExecutorSession) {
+    return undefined;
+  }
+  if (session.executorAgentIds?.[stepId]) {
+    return session.executorAgentIds[stepId];
+  }
+  if (session.currentRankId === stepId && session.executorAgentId) {
+    return session.executorAgentId;
+  }
+  return undefined;
 }
 
 export function setCurrentRankStep(session: SessionState, stepId: string | undefined): void {
@@ -450,6 +507,10 @@ export function setCurrentRankStepIds(
 }
 
 export function clearCurrentRankWave(session: SessionState): void {
+  const waveIds =
+    session.currentRankStepIds ??
+    (session.currentRankId ? [session.currentRankId] : []);
+  clearCookedRankSteps(session, waveIds);
   session.currentRankStepIds = undefined;
   session.currentRankId = undefined;
 }

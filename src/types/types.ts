@@ -51,8 +51,10 @@ export interface SessionState {
   sliceIndex: number;
   fixAttempts: number;
   executorAgentId?: string;
+  executorAgentIds?: Record<string, string>;
   parentWorktreePath?: string;
   childWorktreePaths?: Record<string, string>;
+  cookedRankStepIds?: string[];
   currentRankId?: string;
   currentRankStepIds?: string[];
   mergeAuditNotes?: string;

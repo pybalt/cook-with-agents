@@ -242,11 +242,16 @@ function runPromptsPlatingSelfcheck(): void {
     specPath: ".kitchen/dishes/test/SPEC.md",
     planPath: ".kitchen/dishes/test/PLAN.md",
     reviewPath: ".kitchen/dishes/test/REVIEW.md",
+    assignedStepLine: "Step 1: example (id: example)",
     ...pipelineVars,
   });
   assert(
     filledImplement.includes("2. npm test"),
     "filled implement prompt should list full plating pipeline",
+  );
+  assert(
+    filledImplement.includes("Step 1: example (id: example)"),
+    "filled implement prompt should include assigned step line",
   );
 
   const filledFix = fill(cookFixPrompt, {

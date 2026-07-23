@@ -10,8 +10,8 @@ import {
   chefPlanPrompt,
   chefReviewPrompt,
   cookFixPrompt,
-  cookImplementPrompt,
   cookMergeAuditFixPrompt,
+  buildImplementPromptForStep,
   buildPlatingPipelineVars,
   buildPlatingReviewVars,
   fill,
@@ -24,6 +24,8 @@ import {
   parseVerdict,
   pruneSessions,
   readReviewBody,
+  recordExecutorAgentId,
+  resolveExecutorAgentId,
   saveSession,
   completeCurrentPlanSlice,
   completePlanWaveSteps,
@@ -166,12 +168,20 @@ function buildMergeAuditFixPrompt(
   });
 }
 
+function implementPromptForStep(
+  config: GrillConfig,
+  session: SessionState,
+  stepId: string,
+): string {
+  return buildImplementPromptForStep(config, session, stepId, promptVars(config, session));
+}
+
 async function runRankWithChildFixLoop(
   sourceCheckout: string,
   config: GrillConfig,
   session: SessionState,
   rankDeps: RankWidth1Deps,
-  createCook: (cwd: string) => CookPort,
+  createCook: (cwd: string, stepId: string) => CookPort,
   initial:
     | { mode: "implement" }
     | { mode: "fix-on-child" }
@@ -189,7 +199,7 @@ async function runRankWithChildFixLoop(
           config,
           session,
           createCook,
-          fill(cookImplementPrompt, promptVars(config, session)),
+          (stepId) => implementPromptForStep(config, session, stepId),
           rankDeps,
         )
       : initial.mode === "continue-rank"
@@ -199,8 +209,8 @@ async function runRankWithChildFixLoop(
             session,
             createCook,
             initial.logLabel === "fix"
-              ? buildMergeAuditFixPrompt(config, session)
-              : fill(cookImplementPrompt, promptVars(config, session)),
+              ? () => buildMergeAuditFixPrompt(config, session)
+              : (stepId) => implementPromptForStep(config, session, stepId),
             rankDeps,
             initial.logLabel ?? "implement",
           )
@@ -254,7 +264,7 @@ async function phaseParallelImplement(
   config: GrillConfig,
   session: SessionState,
   rankDeps: RankWidth1Deps,
-  createCook: (cwd: string) => CookPort,
+  createCook: (cwd: string, stepId: string) => CookPort,
 ): Promise<boolean> {
   saveSession(config, session);
   return runRankWithChildFixLoop(sourceCheckout, config, session, rankDeps, createCook, {
@@ -267,7 +277,7 @@ async function phaseWidth1Fix(
   config: GrillConfig,
   session: SessionState,
   rankDeps: RankWidth1Deps,
-  createCook: (cwd: string) => CookPort,
+  createCook: (cwd: string, stepId: string) => CookPort,
   testResult: TestResult,
 ): Promise<boolean> {
   session.phase = "fix";
@@ -375,7 +385,7 @@ async function runTestCycle(
   hooks: AgentRunHooks | undefined,
   sourceCheckout: string,
   rankDeps: RankWidth1Deps,
-  createChildCook: (cwd: string) => CookPort,
+  createChildCook: (cwd: string, stepId: string) => CookPort,
 ): Promise<TestCycleOutcome> {
   let accepted = false;
   while (!accepted) {
@@ -604,12 +614,12 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
 
     const activeChildCooks = new Set<CookPort>();
 
-    const createChildCook = (cwd: string): CookPort => {
+    const createChildCook = (cwd: string, stepId: string): CookPort => {
       const childCook = ports.createCook({
         config: configWithCwd(parentPlatingConfig, cwd),
-        existingAgentId: session.executorAgentId,
+        existingAgentId: resolveExecutorAgentId(session, stepId, config.persistExecutorSession),
         onAgentIdChange: (agentId) => {
-          session.executorAgentId = agentId;
+          recordExecutorAgentId(session, stepId, agentId);
           saveSession(config, session);
         },
         hooks: agentHooks,

@@ -10,6 +10,8 @@ import {
   initSession,
   pathFor,
   readPlanMarkdown,
+  recordExecutorAgentId,
+  resolveExecutorAgentId,
   saveSession,
   setCurrentRankStepIds,
 } from "../kitchen/state.js";
@@ -44,6 +46,7 @@ import {
   type MergeAuditPorts,
 } from "../loop/merge-audit-stub.js";
 import { handleWidth1CookOutcome } from "../loop/width1-cook-outcome.js";
+import { buildImplementPromptForStep } from "../prompts/prompts.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -203,7 +206,11 @@ async function runDistinctChildPathsSelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement wave",
+      (stepId) => buildImplementPromptForStep(config, session, stepId, {
+        specPath: pathFor(config, session.sessionId, "SPEC.md"),
+        planPath: pathFor(config, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+      }),
       deps,
     );
 
@@ -282,7 +289,9 @@ async function runMidRankResumeSelfcheck(): Promise<void> {
     openDishParentWorktree(sourceCheckout, config, session, deps);
     const ctx = buildWorktreeContext(sourceCheckout, config, session);
     const left = ensureChildWorktree(ctx, "left", git);
-    session.childWorktreePaths = { left: left.path };
+    const right = ensureChildWorktree(ctx, "right", git);
+    session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left"];
     setCurrentRankStepIds(session, ["left", "right"]);
     session.phase = "rank";
     saveSession(config, session);
@@ -314,7 +323,11 @@ async function runMidRankResumeSelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "continue wave",
+      (stepId) => buildImplementPromptForStep(config, session, stepId, {
+        specPath: pathFor(config, session.sessionId, "SPEC.md"),
+        planPath: pathFor(config, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+      }),
       deps,
     );
     assert(outcome.type === "implemented", `continue-rank should finish wave, got ${outcome.type}`);
@@ -357,7 +370,11 @@ async function runPostPlateWaveCompletionSelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement wave",
+      (stepId) => buildImplementPromptForStep(config, session, stepId, {
+        specPath: pathFor(config, session.sessionId, "SPEC.md"),
+        planPath: pathFor(config, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+      }),
       deps,
     );
     if (outcome.type !== "implemented") {
@@ -746,6 +763,116 @@ async function runPartialWaveParentFixSelfcheck(): Promise<void> {
   });
 }
 
+async function runDistinctAgentSessionsSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const persistConfig = { ...config, persistExecutorSession: true };
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, persistConfig, session, deps);
+
+    const agentIdsByStep = new Map<string, string>();
+    let nextAgent = 0;
+    const createCook = (cwd: string, stepId: string): CookPort => {
+      const existing = resolveExecutorAgentId(session, stepId, true);
+      const agentId = existing ?? `agent-${stepId}-${nextAgent++}`;
+      recordExecutorAgentId(session, stepId, agentId);
+      saveSession(persistConfig, session);
+      agentIdsByStep.set(stepId, agentId);
+      return {
+        agentId,
+        async send() {
+          return "implemented";
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      };
+    };
+
+    const outcome = await runParallelImplementRank(
+      sourceCheckout,
+      persistConfig,
+      session,
+      createCook,
+      (stepId) => `implement ${stepId}`,
+      deps,
+    );
+
+    assert(outcome.type === "implemented", `expected implemented, got ${outcome.type}`);
+    assert(agentIdsByStep.size === 2, "parallel wave should create one agent per step");
+    assert(
+      agentIdsByStep.get("left") !== agentIdsByStep.get("right"),
+      "parallel steps must not share executor agent ids",
+    );
+    assert(
+      session.executorAgentIds?.left !== session.executorAgentIds?.right,
+      "session should persist distinct executorAgentIds per step",
+    );
+  });
+}
+
+async function runPerStepPromptAssignmentSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+
+    const promptsByStep = new Map<string, string>();
+    const createCook = (_cwd: string, stepId: string): CookPort => ({
+      async send(prompt) {
+        promptsByStep.set(stepId, prompt);
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const promptVars = {
+      specPath: pathFor(config, session.sessionId, "SPEC.md"),
+      planPath: pathFor(config, session.sessionId, "PLAN.md"),
+      reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+    };
+
+    const outcome = await runParallelImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      (stepId) => buildImplementPromptForStep(config, session, stepId, promptVars),
+      deps,
+    );
+
+    assert(outcome.type === "implemented", `expected implemented, got ${outcome.type}`);
+    const leftPrompt = promptsByStep.get("left");
+    const rightPrompt = promptsByStep.get("right");
+    assert(!!leftPrompt && !!rightPrompt, "each parallel step should receive an implement prompt");
+    assert(leftPrompt! !== rightPrompt!, "parallel steps must receive distinct step assignments");
+    assert(leftPrompt!.includes("(id: left)"), "left prompt should name the left step id");
+    assert(rightPrompt!.includes("(id: right)"), "right prompt should name the right step id");
+  });
+}
+
 async function runShutdownCancelParallelCooksSelfcheck(): Promise<void> {
   await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
     let shutdownRequested = false;
@@ -799,7 +926,11 @@ async function runShutdownCancelParallelCooksSelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement wave",
+      (stepId) => buildImplementPromptForStep(config, session, stepId, {
+        specPath: pathFor(config, session.sessionId, "SPEC.md"),
+        planPath: pathFor(config, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+      }),
       deps,
     );
     assert(outcome.type === "cancelled", `shutdown should cancel parallel cooks, got ${outcome.type}`);
@@ -839,6 +970,8 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runDistinctChildPathsSelfcheck();
   await runSerializedMergeOrderSelfcheck();
   await runMidRankResumeSelfcheck();
+  await runDistinctAgentSessionsSelfcheck();
+  await runPerStepPromptAssignmentSelfcheck();
   await runPostPlateWaveCompletionSelfcheck();
   await runOrphanCleanupSelfcheck();
   await runPartialWaveChildFixSelfcheck();

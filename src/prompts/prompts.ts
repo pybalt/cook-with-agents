@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parsePlanDag, type PlanStep } from "../dag/index.js";
+import { readPlanMarkdown } from "../kitchen/state.js";
 import { parseFailedCourseFromCombined } from "../plating/run-tests-pipeline.js";
-import type { GrillConfig, TestResult } from "../types/types.js";
+import type { GrillConfig, SessionState, TestResult } from "../types/types.js";
 
 const promptsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "prompts");
 
@@ -31,6 +33,30 @@ export function buildPlatingPipelineVars(config: GrillConfig): Record<string, st
     platingCourseCount: String(config.testCommands.length),
     testCommandsList: formatTestCommandsList(config.testCommands),
   };
+}
+
+export function formatPlanStepAssignment(step: PlanStep): string {
+  const parts = [`Step ${step.index}: ${step.title}`, `(id: ${step.id})`];
+  if (step.dependsOn.length > 0) {
+    parts.push(`depends_on: [${step.dependsOn.join(", ")}]`);
+  }
+  return parts.join(" ");
+}
+
+export function buildImplementPromptForStep(
+  config: GrillConfig,
+  session: SessionState,
+  stepId: string,
+  promptVars: Record<string, string>,
+): string {
+  const planMarkdown = readPlanMarkdown(config, session);
+  const step = parsePlanDag(planMarkdown).find((candidate) => candidate.id === stepId);
+  const assignedStepLine = step ? formatPlanStepAssignment(step) : stepId;
+  return fill(cookImplementPrompt, {
+    ...promptVars,
+    ...buildPlatingPipelineVars(config),
+    assignedStepLine,
+  });
 }
 
 export function buildPlatingReviewVars(

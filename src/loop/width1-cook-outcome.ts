@@ -93,6 +93,15 @@ export function handleWidth1CookOutcome(
         `rank ${phase} on step ${outcome.stepId}`,
       );
       return "stop";
+    case "cook-failed":
+      appendRecoveryNotes(
+        session,
+        `Rank ${phase} failed on step "${outcome.stepId}"; child worktree retained for resume`,
+      );
+      session.phase = "recovery";
+      saveSession(config, session);
+      log(config, session, `rank cook failed on step ${outcome.stepId} — dish in recovery`);
+      return "stop";
     case "implemented":
       saveSession(config, session);
       return "continue";

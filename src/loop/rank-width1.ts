@@ -70,8 +70,8 @@ export async function runWidth1ImplementRank(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
-  createCook: (cwd: string) => CookPort,
-  implementPrompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
   const narrowed = { ...harnessConfig, maxParallelSteps: WIDTH1_PARALLEL_LIMIT };
@@ -80,7 +80,7 @@ export async function runWidth1ImplementRank(
     narrowed,
     session,
     createCook,
-    implementPrompt,
+    promptForStep,
     deps,
   );
 }
@@ -89,7 +89,7 @@ export async function runWidth1FixRank(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
-  createCook: (cwd: string) => CookPort,
+  createCook: (cwd: string, stepId: string) => CookPort,
   fixPrompt: string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {

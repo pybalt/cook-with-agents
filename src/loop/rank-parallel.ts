@@ -8,6 +8,7 @@ import {
   log,
   readPlanMarkdown,
   recordChildWorktreePath,
+  recordCookedRankStep,
   saveSession,
   sessionDir,
   setCurrentRankStep,
@@ -369,7 +370,8 @@ export type ParallelCookOutcome =
   | { type: "merge-recovery-failed"; stepId: string }
   | { type: "audit-fix"; stepId: string; scope: "child" | "parent" }
   | { type: "audit-rollback"; stepId: string; scope: "child" | "parent" }
-  | { type: "transport-exhausted"; stepId: string };
+  | { type: "transport-exhausted"; stepId: string }
+  | { type: "cook-failed"; stepId: string };
 
 export type Width1CookOutcome = ParallelCookOutcome;
 
@@ -377,7 +379,8 @@ type CookPreface =
   | { type: "cook-done"; stepId: string; childPath: string }
   | { type: "blocked"; output: string }
   | { type: "cancelled" }
-  | { type: "transport-exhausted"; stepId: string };
+  | { type: "transport-exhausted"; stepId: string }
+  | { type: "cook-failed"; stepId: string; detail: string };
 
 export async function ensureRankChildWorktree(
   sourceCheckout: string,
@@ -399,18 +402,29 @@ async function runCookInChild(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepId: string,
-  createCook: (cwd: string) => CookPort,
-  prompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps,
   logLabel: "implement" | "fix",
 ): Promise<CookPreface> {
-  const child = await ensureRankChildWorktree(
-    sourceCheckout,
-    harnessConfig,
-    session,
-    stepId,
-    deps,
-  );
+  let child: ChildWorktreeRef;
+  try {
+    child = await ensureRankChildWorktree(
+      sourceCheckout,
+      harnessConfig,
+      session,
+      stepId,
+      deps,
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    appendRecoveryNotes(
+      session,
+      `Rank child worktree ensure failed for step "${stepId}": ${detail}`,
+    );
+    saveSession(harnessConfig, session);
+    return { type: "cook-failed", stepId, detail };
+  }
 
   if (deps.isShutdownRequested?.()) {
     return { type: "cancelled" };
@@ -421,13 +435,13 @@ async function runCookInChild(
     session,
     `rank wave — ${logLabel === "implement" ? "cooking" : "fixing"} step ${stepId} in child worktree`,
   );
-  const childCook = createCook(child.path);
+  const childCook = createCook(child.path, stepId);
   try {
     const sendResult = await runWithTransportRetry(
       harnessConfig,
       session,
       `rank ${logLabel} ${stepId}`,
-      () => childCook.send(prompt),
+      () => childCook.send(promptForStep(stepId)),
     );
     if (sendResult.status === "exhausted") {
       return { type: "transport-exhausted", stepId };
@@ -435,6 +449,14 @@ async function runCookInChild(
     if (/^\s*BLOCKED:/m.test(sendResult.value)) {
       return { type: "blocked", output: sendResult.value };
     }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    appendRecoveryNotes(
+      session,
+      `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
+    );
+    saveSession(harnessConfig, session);
+    return { type: "cook-failed", stepId, detail };
   } finally {
     await childCook.close();
   }
@@ -443,7 +465,20 @@ async function runCookInChild(
     return { type: "cancelled" };
   }
 
-  commitChildWorktreeIfDirty(child.path, stepId);
+  try {
+    commitChildWorktreeIfDirty(child.path, stepId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    appendRecoveryNotes(
+      session,
+      `Rank child commit failed for step "${stepId}": ${detail}`,
+    );
+    saveSession(harnessConfig, session);
+    return { type: "cook-failed", stepId, detail };
+  }
+
+  recordCookedRankStep(session, stepId);
+  saveSession(harnessConfig, session);
   return { type: "cook-done", stepId, childPath: child.path };
 }
 
@@ -456,6 +491,9 @@ function mapCookPrefaceToOutcome(preface: CookPreface): ParallelCookOutcome | nu
   }
   if (preface.type === "cancelled") {
     return { type: "cancelled" };
+  }
+  if (preface.type === "cook-failed") {
+    return { type: "cook-failed", stepId: preface.stepId };
   }
   return { type: "transport-exhausted", stepId: preface.stepId };
 }
@@ -494,14 +532,16 @@ function listStepsNeedingCook(
   session: SessionState,
   waveStepIds: readonly string[],
 ): string[] {
-  return waveStepIds.filter((stepId) => !session.childWorktreePaths?.[stepId]);
+  const cooked = new Set(session.cookedRankStepIds ?? []);
+  return waveStepIds.filter((stepId) => !cooked.has(stepId));
 }
 
 function listStepsReadyToMerge(
   session: SessionState,
   waveStepIds: readonly string[],
 ): string[] {
-  return waveStepIds.filter((stepId) => !!session.childWorktreePaths?.[stepId]);
+  const cooked = new Set(session.cookedRankStepIds ?? []);
+  return waveStepIds.filter((stepId) => cooked.has(stepId));
 }
 
 async function runParallelCooks(
@@ -509,8 +549,8 @@ async function runParallelCooks(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepIds: readonly string[],
-  createCook: (cwd: string) => CookPort,
-  prompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps,
   logLabel: "implement" | "fix",
 ): Promise<
@@ -530,7 +570,7 @@ async function runParallelCooks(
       session,
       stepIds[0]!,
       createCook,
-      prompt,
+      promptForStep,
       deps,
       logLabel,
     );
@@ -546,18 +586,28 @@ async function runParallelCooks(
   }
 
   const results = await Promise.all(
-    stepIds.map((stepId) =>
-      runCookInChild(
-        sourceCheckout,
-        harnessConfig,
-        session,
-        stepId,
-        createCook,
-        prompt,
-        deps,
-        logLabel,
-      ),
-    ),
+    stepIds.map(async (stepId) => {
+      try {
+        return await runCookInChild(
+          sourceCheckout,
+          harnessConfig,
+          session,
+          stepId,
+          createCook,
+          promptForStep,
+          deps,
+          logLabel,
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        appendRecoveryNotes(
+          session,
+          `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
+        );
+        saveSession(harnessConfig, session);
+        return { type: "cook-failed" as const, stepId, detail };
+      }
+    }),
   );
 
   for (const preface of results) {
@@ -579,8 +629,8 @@ async function runRankWave(
   harnessConfig: GrillConfig,
   session: SessionState,
   waveStepIds: readonly string[],
-  createCook: (cwd: string) => CookPort,
-  prompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps,
   logLabel: "implement" | "fix",
 ): Promise<ParallelCookOutcome> {
@@ -599,7 +649,7 @@ async function runRankWave(
     session,
     needingCook,
     createCook,
-    prompt,
+    promptForStep,
     deps,
     logLabel,
   );
@@ -634,8 +684,8 @@ export async function runParallelImplementRank(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
-  createCook: (cwd: string) => CookPort,
-  implementPrompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
   const planMarkdown = readPlanMarkdown(harnessConfig, session);
@@ -654,7 +704,7 @@ export async function runParallelImplementRank(
     session,
     waveStepIds,
     createCook,
-    implementPrompt,
+    promptForStep,
     deps,
     "implement",
   );
@@ -664,8 +714,8 @@ export async function runParallelContinueRank(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
-  createCook: (cwd: string) => CookPort,
-  prompt: string,
+  createCook: (cwd: string, stepId: string) => CookPort,
+  promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
   logLabel: "implement" | "fix" = "implement",
 ): Promise<ParallelCookOutcome> {
@@ -681,7 +731,7 @@ export async function runParallelContinueRank(
     session,
     waveStepIds,
     createCook,
-    prompt,
+    promptForStep,
     deps,
     logLabel,
   );
@@ -691,7 +741,7 @@ export async function runParallelFixRank(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
-  createCook: (cwd: string) => CookPort,
+  createCook: (cwd: string, stepId: string) => CookPort,
   fixPrompt: string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
@@ -711,7 +761,7 @@ export async function runParallelFixRank(
     session,
     waveStepIds,
     createCook,
-    fixPrompt,
+    () => fixPrompt,
     deps,
     "fix",
   );

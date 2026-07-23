@@ -218,7 +218,7 @@ async function runParentAndChildFlowSelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement alpha",
+      () => "implement alpha",
       deps,
     );
 
@@ -558,7 +558,7 @@ async function runChildFixReentrySelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement alpha",
+      () => "implement alpha",
       deps,
     );
 
@@ -624,7 +624,7 @@ async function runMergeConflictRecoverySelfcheck(): Promise<void> {
       config,
       session,
       createCook,
-      "implement alpha",
+      () => "implement alpha",
       deps,
     );
 
