@@ -4,6 +4,7 @@ import { join, relative, resolve, sep } from "node:path";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   buildServiceSummaryContent,
+  buildServiceSummaryInput,
   finalizeDishTerminalState,
   readServiceSummary,
   serviceSummaryHarnessPath,
@@ -113,6 +114,17 @@ function runServiceSummarySelfcheck(): void {
       recursive: true,
     });
     writeFileSync(pathFor(config, dishId, "session.json"), "{}");
+    writeFileSync(
+      pathFor(config, dishId, "PLAN.md"),
+      [
+        "# Plan",
+        "- [x] Step 1: Season the types (id: types)",
+        "- [ ] Step 2: Dice the DAG (id: dag) depends_on: [types]",
+      ].join("\n"),
+    );
+
+    const fromPlan = buildServiceSummaryContent(buildServiceSummaryInput(config, session));
+    assert(fromPlan.includes("Step 1: Season the types"), "what changed should list completed plan steps from PLAN.md");
 
     const firstPath = writeServiceSummary(config, session);
     const firstContent = readFileSync(firstPath, "utf8");

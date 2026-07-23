@@ -63,12 +63,11 @@ function parentBranchExists(
   );
 }
 
-function parseDirtyTrackedPaths(stdout: string): string[] {
+function parsePorcelainPaths(stdout: string): string[] {
   return stdout
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
     .filter((line) => line.length > 0)
-    .filter((line) => !line.startsWith("??"))
     .map((line) => line.slice(3).trim());
 }
 
@@ -118,7 +117,7 @@ export function integrateParentIntoSourceCheckout(
     };
   }
 
-  const dirtyPaths = parseDirtyTrackedPaths(status.stdout);
+  const dirtyPaths = parsePorcelainPaths(status.stdout);
   if (dirtyPaths.length > 0) {
     return {
       status: "error",

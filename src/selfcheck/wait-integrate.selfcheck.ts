@@ -52,12 +52,17 @@ function makeConfig(cwd: string, kitchenDir: string): GrillConfig {
   };
 }
 
-function initGitRepo(repoPath: string, git: GitRunner): void {
+function initGitRepo(repoPath: string, git: GitRunner, gitignoreLines: string[] = []): void {
   runGitOrThrow(git, repoPath, ["init"]);
   runGitOrThrow(git, repoPath, ["config", "user.email", "wait-integrate@test"]);
   runGitOrThrow(git, repoPath, ["config", "user.name", "wait integrate selfcheck"]);
   writeFileSync(join(repoPath, "base.txt"), "base\n");
-  runGitOrThrow(git, repoPath, ["add", "base.txt"]);
+  if (gitignoreLines.length > 0) {
+    writeFileSync(join(repoPath, ".gitignore"), `${gitignoreLines.join("\n")}\n`);
+    runGitOrThrow(git, repoPath, ["add", "base.txt", ".gitignore"]);
+  } else {
+    runGitOrThrow(git, repoPath, ["add", "base.txt"]);
+  }
   runGitOrThrow(git, repoPath, ["commit", "-m", "init"]);
 }
 
@@ -146,7 +151,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
 
     const sourceCheckout = mkdtempSync(join(tmpdir(), "wait-integrate-source-"));
     const git = createProcessGitRunner();
-    initGitRepo(sourceCheckout, git);
+    initGitRepo(sourceCheckout, git, [kitchenDir]);
     const integrateConfig = makeConfig(sourceCheckout, kitchenDir);
     const dishSessionDir = resolve(sourceCheckout, kitchenDir, "dishes", DISH_ID);
     mkdirSync(dishSessionDir, { recursive: true });
@@ -192,7 +197,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     assert(cliExit === 0, "integrate CLI should exit 0 on already-merged clean state");
 
     const dirtySource = mkdtempSync(join(tmpdir(), "wait-integrate-dirty-"));
-    initGitRepo(dirtySource, git);
+    initGitRepo(dirtySource, git, [kitchenDir]);
     const dirtyDishId = "20260101T000002Z-cccc";
     const dirtyConfig = makeConfig(dirtySource, kitchenDir);
     const dirtyDishDir = resolve(dirtySource, kitchenDir, "dishes", dirtyDishId);
@@ -232,6 +237,46 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       );
     }
 
+    const untrackedSource = mkdtempSync(join(tmpdir(), "wait-integrate-untracked-"));
+    initGitRepo(untrackedSource, git, [kitchenDir]);
+    const untrackedDishId = "20260101T000004Z-eeee";
+    const untrackedConfig = makeConfig(untrackedSource, kitchenDir);
+    const untrackedDishDir = resolve(untrackedSource, kitchenDir, "dishes", untrackedDishId);
+    mkdirSync(untrackedDishDir, { recursive: true });
+    const untrackedCtx: WorktreeContext = {
+      sourceCheckout: untrackedSource,
+      dishSessionDir: untrackedDishDir,
+      sessionId: untrackedDishId,
+    };
+    const untrackedParent = ensureParentWorktree(untrackedCtx, git);
+    writeFileSync(join(untrackedParent.path, "untracked-feature.txt"), "from parent\n");
+    runGitOrThrow(git, untrackedParent.path, ["add", "untracked-feature.txt"]);
+    runGitOrThrow(git, untrackedParent.path, ["commit", "-m", "parent untracked feature"]);
+    writeFileSync(join(untrackedSource, "stray.txt"), "untracked\n");
+
+    const untrackedSession: SessionState = {
+      sessionId: untrackedDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: untrackedParent.path,
+      sourceCheckoutPath: untrackedSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(untrackedConfig, untrackedSession);
+
+    const untracked = integrateParentIntoSourceCheckout(untrackedConfig, untrackedSession, git);
+    assert(untracked.status === "error", "integrate should refuse untracked porcelain");
+    if (untracked.status === "error") {
+      assert(
+        untracked.dirtyPaths?.includes("stray.txt") === true,
+        "untracked refusal should include stray paths",
+      );
+    }
+
     const missingSourceDishId = "20260101T000003Z-dddd";
     const missingSourceConfig = makeConfig(sourceCheckout, kitchenDir);
     const missingSession: SessionState = {
@@ -256,7 +301,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     }
 
     const conflictSource = mkdtempSync(join(tmpdir(), "wait-integrate-conflict-"));
-    initGitRepo(conflictSource, git);
+    initGitRepo(conflictSource, git, [kitchenDir]);
 
     const conflictDishId = "20260101T000001Z-bbbb";
     const conflictConfig = makeConfig(conflictSource, kitchenDir);
@@ -312,6 +357,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
 
     rmSync(sourceCheckout, { recursive: true, force: true });
     rmSync(dirtySource, { recursive: true, force: true });
+    rmSync(untrackedSource, { recursive: true, force: true });
     rmSync(conflictSource, { recursive: true, force: true });
   } finally {
     const harnessPath = resolve(cwd, kitchenDir);
