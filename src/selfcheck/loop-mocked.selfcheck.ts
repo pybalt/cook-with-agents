@@ -83,6 +83,7 @@ function makeBaseOptions(cwd: string, ports: LoopPorts, overrides?: Partial<Gril
     kitchenDir: ".kitchen-loop-mock",
     testCommand: "true",
     testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
     maxIterations: 10,
     maxFixAttemptsPerSlice: 5,
     maxParallelSteps: 4,
@@ -143,7 +144,7 @@ function createMockPorts(
       async cancelActiveRun() {},
       async close() {},
     }),
-    runTests: (cfg) => {
+    runTests: async (cfg) => {
       tracker.lastTestCwd = cfg.cwd;
       return {
         exitCode: 0,

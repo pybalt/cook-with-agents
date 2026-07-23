@@ -26,6 +26,7 @@ function makeConfig(testCommands: string[]): GrillConfig {
     kitchenDir: ".kitchen",
     testCommand: testCommands[0] ?? "npm test",
     testCommands,
+    platingCourses: testCommands.map((command) => ({ kind: "command", command })),
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,

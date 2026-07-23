@@ -71,7 +71,7 @@ export class CommandCourse implements Course {
 
   private readonly command: string;
 
-  execute(ctx: CourseContext): CourseResult {
+  async execute(ctx: CourseContext): Promise<CourseResult> {
     const result = this.runCommand
       ? this.runCommand(this.command, ctx)
       : runArgvCommand(ctx.cwd, this.command);

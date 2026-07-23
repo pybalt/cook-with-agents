@@ -19,9 +19,14 @@ export const chefMergeAuditParentPrompt = load("chef-merge-audit-parent.txt");
 export const cookImplementPrompt = load("cook-implement.txt");
 export const cookFixPrompt = load("cook-fix.txt");
 export const cookMergeAuditFixPrompt = load("cook-merge-audit-fix.txt");
+export const tasterCoursePrompt = load("taster-course.txt");
 
 export function fill(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? "");
+}
+
+export function buildTasterCoursePrompt(brief: string, cwd: string): string {
+  return fill(tasterCoursePrompt, { brief, cwd });
 }
 
 export function formatTestCommandsList(commands: string[]): string {

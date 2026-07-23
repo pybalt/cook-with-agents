@@ -1,15 +1,17 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { assertKitchenDirContained } from "../kitchen/state.js";
-import type { GrillCommand, GrillConfig, GrillRunOptions, ModelConfig } from "../types/types.js";
+import type { GrillCommand, GrillConfig, GrillRunOptions, ModelConfig, PlatingCourseSpec } from "../types/types.js";
 
 interface FileConfig {
   chef?: ModelConfig;
   cook?: ModelConfig;
+  taster?: ModelConfig;
   cwd?: string;
   kitchenDir?: string;
   testCommand?: string;
   testCommands?: string[];
+  platingCourses?: unknown[];
   maxIterations?: number;
   maxFixAttemptsPerSlice?: number;
   maxParallelSteps?: number;
@@ -269,6 +271,116 @@ export function resolveTestCommands(input: {
   return [input.fileTestCommand ?? "npm test"];
 }
 
+function mapTestCommandsToPlatingCourses(testCommands: string[]): PlatingCourseSpec[] {
+  return testCommands.map((command) => ({ kind: "command", command }));
+}
+
+function parsePlatingCourseSpec(raw: unknown, index: number): PlatingCourseSpec {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error(`platingCourses[${index}] must be an object`);
+  }
+  const entry = raw as Record<string, unknown>;
+  const kind = entry.kind;
+  if (kind === "command") {
+    if (typeof entry.command !== "string" || !entry.command.trim()) {
+      throw new Error(`platingCourses[${index}] command course requires non-empty command`);
+    }
+    parseTestCommandArgv(entry.command);
+    return { kind: "command", command: entry.command };
+  }
+  if (kind === "taster") {
+    if (typeof entry.brief !== "string" || !entry.brief.trim()) {
+      throw new Error(`platingCourses[${index}] taster course requires non-empty brief`);
+    }
+    const label =
+      typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : undefined;
+    return { kind: "taster", brief: entry.brief.trim(), label };
+  }
+  throw new Error(
+    `platingCourses[${index}] unknown kind ${JSON.stringify(kind)}; expected "command" or "taster"`,
+  );
+}
+
+function parseFilePlatingCourses(value: unknown): PlatingCourseSpec[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("platingCourses must be a non-empty array when present");
+  }
+  return value.map((entry, index) => parsePlatingCourseSpec(entry, index));
+}
+
+export function applyCliTestCommandsToPlatingCourses(
+  platingCourses: PlatingCourseSpec[],
+  cliTestCommands: string[],
+): PlatingCourseSpec[] {
+  const cliCommands = cliTestCommands.map((command) => ({ kind: "command" as const, command }));
+  const result: PlatingCourseSpec[] = [];
+  let cliIndex = 0;
+
+  for (const course of platingCourses) {
+    if (course.kind === "taster") {
+      result.push(course);
+      continue;
+    }
+    if (cliIndex < cliCommands.length) {
+      result.push(cliCommands[cliIndex]!);
+      cliIndex += 1;
+    }
+  }
+
+  while (cliIndex < cliCommands.length) {
+    result.push(cliCommands[cliIndex]!);
+    cliIndex += 1;
+  }
+
+  return result;
+}
+
+export function deriveTestCommandsFromPlatingCourses(
+  platingCourses: readonly PlatingCourseSpec[],
+): string[] {
+  const commands = platingCourses
+    .filter((course): course is Extract<PlatingCourseSpec, { kind: "command" }> => course.kind === "command")
+    .map((course) => course.command);
+  return commands.length > 0 ? commands : ["npm test"];
+}
+
+export function resolvePlatingCourses(input: {
+  cliTestCommands?: string[];
+  filePlatingCourses?: PlatingCourseSpec[];
+  fileTestCommand?: string;
+  fileTestCommands?: string[];
+}): PlatingCourseSpec[] {
+  const base =
+    input.filePlatingCourses ??
+    mapTestCommandsToPlatingCourses(
+      resolveTestCommands({
+        fileTestCommand: input.fileTestCommand,
+        fileTestCommands: input.fileTestCommands,
+      }),
+    );
+
+  if (input.cliTestCommands && input.cliTestCommands.length > 0) {
+    return applyCliTestCommandsToPlatingCourses(base, input.cliTestCommands);
+  }
+
+  return base;
+}
+
+export function validatePlatingCourses(platingCourses: PlatingCourseSpec[]): void {
+  for (const course of platingCourses) {
+    if (course.kind === "command") {
+      parseTestCommandArgv(course.command);
+      continue;
+    }
+    if (!course.brief.trim()) {
+      throw new Error("taster course brief must not be empty");
+    }
+  }
+}
+
 export function validateTestCommands(testCommands: string[]): void {
   for (const command of testCommands) {
     parseTestCommandArgv(command);
@@ -342,11 +454,16 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       params: [{ id: "fast", value: "false" }],
     };
 
-  const testCommands = resolveTestCommands({
+  const taster = fileConfig.taster;
+  const filePlatingCourses = parseFilePlatingCourses(fileConfig.platingCourses);
+  const platingCourses = resolvePlatingCourses({
     cliTestCommands: parsed.testCommands.length > 0 ? parsed.testCommands : undefined,
+    filePlatingCourses,
     fileTestCommand: fileConfig.testCommand,
     fileTestCommands: fileConfig.testCommands,
   });
+  validatePlatingCourses(platingCourses);
+  const testCommands = deriveTestCommandsFromPlatingCourses(platingCourses);
   validateTestCommands(testCommands);
   const testCommand = testCommands[0]!;
   const provider = parseProviderId(fileConfig.provider);
@@ -363,10 +480,12 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     command: "run",
     chef,
     cook,
+    taster,
     cwd: parsed.cwd,
     kitchenDir,
     testCommand,
     testCommands,
+    platingCourses,
     maxIterations: parsed.maxIterations ?? fileConfig.maxIterations ?? 30,
     maxFixAttemptsPerSlice:
       fileConfig.maxFixAttemptsPerSlice ?? 5,
@@ -397,6 +516,7 @@ function defaultConfig(cwd: string): GrillConfig {
     kitchenDir: ".kitchen",
     testCommand: "npm test",
     testCommands: ["npm test"],
+    platingCourses: [{ kind: "command", command: "npm test" }],
     maxIterations: 30,
     maxFixAttemptsPerSlice: 5,
     maxParallelSteps: 4,
@@ -446,8 +566,9 @@ Plating commands (--test / config testCommand / testCommands):
   Commands are argv token lists, not shell scripts. cook spawns them with shell: false.
   Do not use shell syntax: &&, |, >, <, redirects, or env-var prefixes.
   Repeat --test to run multiple plating courses in order (stop on first failure).
-  CLI --test flags override config testCommands when any --test is passed; otherwise
-  config testCommands (or lone testCommand) applies; default is npm test.
+  CLI --test flags override config command courses when any --test is passed and preserve
+  config taster courses; otherwise config platingCourses, testCommands (or lone testCommand)
+  applies; default is npm test.
   Multi-word commands need no shell quotes when passed through npm run cook --, e.g.
   npm run cook -- "spec" --test npm run typecheck --test npm test
 
@@ -493,9 +614,15 @@ then oldest dishes beyond maxSessions (default 20). The active/resumed dish is n
 pruned.
 
 Config file (optional): cook.config.json or .cook.config.json in --cwd
-  Keys: chef, cook, provider (default cursor), kitchenDir (default .kitchen), testCommand,
-  testCommands, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4),
+  Keys: chef, cook, taster (optional taster model; defaults to cook), provider (default cursor),
+  kitchenDir (default .kitchen), testCommand, testCommands, platingCourses, maxIterations,
+  maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3),
   persistExecutorSession, sessionTtlDays, maxSessions
+  platingCourses: ordered list of plating courses. Each entry is either
+    { "kind": "command", "command": "<argv string>" } or
+    { "kind": "taster", "brief": "<verify-only brief>", "label": "<optional log label>" }.
+  When platingCourses is absent, testCommand / testCommands map to command courses.
+  CLI --test overrides command entries only and keeps config taster entries.
   testCommand / testCommands use the same argv tokenization and shell: false spawn rules
   as --test. Do not store API keys in config files; use CURSOR_API_KEY instead.
 

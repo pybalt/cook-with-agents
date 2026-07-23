@@ -17,15 +17,15 @@ export {
 export function aggregatePipelineTestResult(
   commands: string[],
   runOnce: (command: string) => TestResult,
-): TestResult {
+): Promise<TestResult> {
   const courses = buildCommandCourses(commands, (cmd) => runOnce(cmd));
   return runCoursePipeline(courses, { cwd: process.cwd() });
 }
 
 export function runTestPipeline(
   config: GrillConfig,
-  runOnce: (command: string) => TestResult,
-): TestResult {
-  const courses = buildCoursesFromConfig(config, (cmd) => runOnce(cmd));
+  deps: import("./course-registry.js").CourseRegistryDeps,
+): Promise<TestResult> {
+  const courses = buildCoursesFromConfig(config, deps);
   return runCoursePipeline(courses, { cwd: config.cwd });
 }

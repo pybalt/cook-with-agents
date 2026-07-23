@@ -47,6 +47,7 @@ const testConfig: GrillConfig = {
   kitchenDir: ".kitchen",
   testCommand: "true",
   testCommands: ["true"],
+  platingCourses: [{ kind: "command", command: "true" }],
   maxIterations: 1,
   maxFixAttemptsPerSlice: 1,
   maxParallelSteps: 4,

@@ -259,6 +259,45 @@ function runCliArgsSelfcheck(): void {
     rmSync(loneFileDir, { recursive: true, force: true });
   }
 
+  const tasterDir = mkdtempSync(join(tmpdir(), "cook-plating-taster-selfcheck-"));
+  try {
+    writeFileSync(
+      join(tasterDir, "cook.config.json"),
+      JSON.stringify({
+        testCommands: ["npm run lint"],
+        platingCourses: [
+          { kind: "command", command: "npm run lint" },
+          { kind: "taster", brief: "verify exports", label: "exports taster" },
+        ],
+      }),
+    );
+    process.env.CURSOR_API_KEY = "test-key";
+    const tasterCfg = loadConfig(["spec", "--cwd", tasterDir]);
+    assert(
+      tasterCfg.platingCourses.length === 2 && tasterCfg.platingCourses[1]?.kind === "taster",
+      "file platingCourses should load taster entries",
+    );
+
+    const cliWithTasterCfg = loadConfig([
+      "spec",
+      "--cwd",
+      tasterDir,
+      "--test",
+      "npm",
+      "run",
+      "typecheck",
+    ]);
+    assert(
+      cliWithTasterCfg.platingCourses.length === 2 &&
+        cliWithTasterCfg.platingCourses[0]?.kind === "command" &&
+        cliWithTasterCfg.platingCourses[0].command === "npm run typecheck" &&
+        cliWithTasterCfg.platingCourses[1]?.kind === "taster",
+      "CLI --test should override command courses and preserve tasters",
+    );
+  } finally {
+    rmSync(tasterDir, { recursive: true, force: true });
+  }
+
   const dishesCmd = parseArgs(["dishes"]);
   assert(dishesCmd.command === "dishes", "dishes should be parsed as command");
   assert(dishesCmd.spec === "", "dishes command should not populate spec");

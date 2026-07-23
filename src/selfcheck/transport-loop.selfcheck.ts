@@ -24,6 +24,7 @@ function baseConfig(cwd: string): GrillConfig {
     kitchenDir: ".kitchen-transport-loop",
     testCommand: "true",
     testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 1,

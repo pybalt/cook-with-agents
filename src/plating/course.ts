@@ -15,7 +15,7 @@ export interface CourseResult {
 export interface Course {
   readonly kind: string;
   readonly label: string;
-  execute(ctx: CourseContext): CourseResult;
+  execute(ctx: CourseContext): Promise<CourseResult>;
 }
 
 export function courseResultFailed(result: CourseResult): boolean {

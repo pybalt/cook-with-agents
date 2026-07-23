@@ -68,6 +68,7 @@ function makeConfig(cwd: string, kitchenDir: string): GrillConfig {
     kitchenDir,
     testCommand: "true",
     testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
     maxIterations: 5,
     maxFixAttemptsPerSlice: 3,
     maxParallelSteps: 4,

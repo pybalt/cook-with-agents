@@ -33,14 +33,14 @@ class StubPassCourse implements Course {
   readonly kind = "stub-pass";
   readonly label = "stub-pass";
 
-  execute(_ctx: CourseContext): CourseResult {
-    return {
+  execute(_ctx: CourseContext): Promise<CourseResult> {
+    return Promise.resolve({
       pass: true,
       exitCode: 0,
       evidence: "stub ok",
       stdout: "stub ok",
       stderr: "",
-    };
+    });
   }
 }
 
@@ -48,14 +48,14 @@ class StubFailCourse implements Course {
   readonly kind = "stub-fail";
   readonly label = "stub-fail";
 
-  execute(_ctx: CourseContext): CourseResult {
-    return {
+  execute(_ctx: CourseContext): Promise<CourseResult> {
+    return Promise.resolve({
       pass: false,
       exitCode: 2,
       evidence: "stub failed",
       stdout: "",
       stderr: "stub failed",
-    };
+    });
   }
 }
 
@@ -65,6 +65,8 @@ function assertPlatingImportBoundary(): void {
     "command-course.ts",
     "course-registry.ts",
     "course-pipeline.ts",
+    "taster-course.ts",
+    "taster-verdict.ts",
   ];
 
   for (const moduleName of modules) {
@@ -86,6 +88,7 @@ function makeConfig(testCommands: string[]): GrillConfig {
     kitchenDir: ".kitchen",
     testCommand: testCommands[0] ?? "npm test",
     testCommands,
+    platingCourses: testCommands.map((command) => ({ kind: "command", command })),
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,
@@ -97,7 +100,7 @@ function makeConfig(testCommands: string[]): GrillConfig {
   };
 }
 
-function runCoursePipelineSelfcheck(): void {
+async function runCoursePipelineSelfcheck(): Promise<void> {
   assertPlatingImportBoundary();
 
   const testCommands = ["npm run typecheck", "npm test", "npm run lint"];
@@ -114,11 +117,11 @@ function runCoursePipelineSelfcheck(): void {
     "registry course labels should match test commands",
   );
 
-  const emptyResult = runCoursePipeline([], { cwd: process.cwd() });
+  const emptyResult = await runCoursePipeline([], { cwd: process.cwd() });
   assert(emptyResult.exitCode === 0, "empty course list should exit 0");
   assert(emptyResult.combined === "", "empty course list should have empty combined output");
 
-  const allPass = runCoursePipeline(
+  const allPass = await runCoursePipeline(
     [
       new StubPassCourse(),
       new StubPassCourse(),
@@ -139,13 +142,13 @@ function runCoursePipelineSelfcheck(): void {
       label: "npm run typecheck",
       execute() {
         executions.push("npm run typecheck");
-        return {
+        return Promise.resolve({
           pass: true,
           exitCode: 0,
           evidence: "typecheck ok",
           stdout: "typecheck ok",
           stderr: "",
-        };
+        });
       },
     },
     {
@@ -153,13 +156,13 @@ function runCoursePipelineSelfcheck(): void {
       label: "npm test",
       execute() {
         executions.push("npm test");
-        return {
+        return Promise.resolve({
           pass: false,
           exitCode: 1,
           evidence: "tests failed",
           stdout: "",
           stderr: "tests failed",
-        };
+        });
       },
     },
     {
@@ -167,18 +170,18 @@ function runCoursePipelineSelfcheck(): void {
       label: "npm run lint",
       execute() {
         executions.push("npm run lint");
-        return {
+        return Promise.resolve({
           pass: true,
           exitCode: 0,
           evidence: "lint ok",
           stdout: "lint ok",
           stderr: "",
-        };
+        });
       },
     },
   ];
 
-  const failFast = runCoursePipeline(failFastCourses, { cwd: process.cwd() });
+  const failFast = await runCoursePipeline(failFastCourses, { cwd: process.cwd() });
   assert(failFast.exitCode === 1, "fail-fast pipeline should return first failure exit code");
   assert(executions.length === 2, "fail-fast pipeline should stop after course 2");
   assert(executions[2] === undefined, "course 3 must not run after fail-fast");
@@ -194,7 +197,7 @@ function runCoursePipelineSelfcheck(): void {
   assert(failed?.total === 3, "failed course total should be 3");
   assert(failed?.command === "npm test", "failed course command should be npm test");
 
-  const stubPipeline = runCoursePipeline(
+  const stubPipeline = await runCoursePipeline(
     [new StubPassCourse(), new StubFailCourse()],
     { cwd: process.cwd() },
   );
@@ -211,13 +214,13 @@ function runCoursePipelineSelfcheck(): void {
       label: "course-one",
       execute() {
         passFalseExitZeroExecutions.push("course-one");
-        return {
+        return Promise.resolve({
           pass: true,
           exitCode: 0,
           evidence: "ok",
           stdout: "ok",
           stderr: "",
-        };
+        });
       },
     },
     {
@@ -225,13 +228,13 @@ function runCoursePipelineSelfcheck(): void {
       label: "course-two",
       execute() {
         passFalseExitZeroExecutions.push("course-two");
-        return {
+        return Promise.resolve({
           pass: false,
           exitCode: 0,
           evidence: "logical failure",
           stdout: "",
           stderr: "logical failure",
-        };
+        });
       },
     },
     {
@@ -239,18 +242,18 @@ function runCoursePipelineSelfcheck(): void {
       label: "course-three",
       execute() {
         passFalseExitZeroExecutions.push("course-three");
-        return {
+        return Promise.resolve({
           pass: true,
           exitCode: 0,
           evidence: "never run",
           stdout: "never run",
           stderr: "",
-        };
+        });
       },
     },
   ];
 
-  const passFalseExitZero = runCoursePipeline(passFalseExitZeroCourses, { cwd: process.cwd() });
+  const passFalseExitZero = await runCoursePipeline(passFalseExitZeroCourses, { cwd: process.cwd() });
   assert(passFalseExitZero.exitCode === 1, "pass false with exit 0 should fail pipeline with exit 1");
   assert(passFalseExitZeroExecutions.length === 2, "pipeline should stop after pass false with exit 0");
   assert(passFalseExitZeroExecutions[2] === undefined, "course 3 must not run after pass false");
@@ -260,4 +263,4 @@ function runCoursePipelineSelfcheck(): void {
   );
 }
 
-runCoursePipelineSelfcheck();
+await runCoursePipelineSelfcheck();

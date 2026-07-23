@@ -3,6 +3,7 @@ export type {
   ChefRunner,
   CookSessionPort,
   CreateCookSessionParams,
+  TasterRunner,
 } from "./provider.js";
 export type { AgentRunHooks } from "./hooks.js";
 export { ProviderFatalError, RecoverableSessionError } from "./errors.js";

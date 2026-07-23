@@ -56,6 +56,10 @@ class MockAgentProvider implements AgentProvider {
     return MOCK_CHEF_OUTPUT;
   }
 
+  async runTaster(_prompt: string, _hooks?: AgentRunHooks): Promise<string> {
+    return "TASTE: PASS";
+  }
+
   createCookSession(params: CreateCookSessionParams): CookSessionPort {
     const session = new MockCookSession();
     if (params.existingSessionId) {
@@ -77,6 +81,7 @@ function defaultGrillConfig(): GrillConfig {
     kitchenDir: ".kitchen",
     testCommand: "true",
     testCommands: ["true"],
+    platingCourses: [{ kind: "command", command: "true" }],
     maxIterations: 1,
     maxFixAttemptsPerSlice: 1,
     maxParallelSteps: 4,
@@ -92,6 +97,8 @@ async function runProviderSmoke(): Promise<void> {
   const provider = new MockAgentProvider();
   const chefOutput = await provider.runChef("plan the dish");
   assert(chefOutput === MOCK_CHEF_OUTPUT, "runChef should return mock chef output");
+  const tasterOutput = await provider.runTaster("verify brief");
+  assert(tasterOutput === "TASTE: PASS", "runTaster should return mock taster output");
 
   const session = provider.createCookSession({
     existingSessionId: MOCK_SESSION_ID,

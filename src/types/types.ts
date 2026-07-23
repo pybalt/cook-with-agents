@@ -11,13 +11,19 @@ export interface ModelConfig {
   params?: ModelParam[];
 }
 
+export type PlatingCourseSpec =
+  | { kind: "command"; command: string }
+  | { kind: "taster"; brief: string; label?: string };
+
 export interface GrillConfig {
   chef: ModelConfig;
   cook: ModelConfig;
+  taster?: ModelConfig;
   cwd: string;
   kitchenDir: string;
   testCommand: string;
   testCommands: string[];
+  platingCourses: PlatingCourseSpec[];
   maxIterations: number;
   maxFixAttemptsPerSlice: number;
   maxParallelSteps: number;

@@ -41,6 +41,7 @@ import {
   parseFailedCourseFromCombined,
   runTestPipeline,
 } from "../plating/run-tests-pipeline.js";
+import { platingCourseLabels } from "../plating/course-registry.js";
 import {
   formatResumeFailureMessage,
   resolveResumeAction,
@@ -110,8 +111,12 @@ function runTestCommandOnce(config: GrillConfig, testCommand: string): TestResul
   return parseRunTestsChildOutput(stdout, stderr);
 }
 
-export function runTests(config: GrillConfig): TestResult {
-  return runTestPipeline(config, (testCommand) => runTestCommandOnce(config, testCommand));
+export async function runTests(config: GrillConfig): Promise<TestResult> {
+  const provider = createAgentProvider(config);
+  return runTestPipeline(config, {
+    runCommand: (testCommand) => runTestCommandOnce(config, testCommand),
+    runTaster: (prompt) => provider.runTaster(prompt),
+  });
 }
 
 export function createDefaultLoopPorts(): LoopPorts {
@@ -394,8 +399,8 @@ async function runTestCycle(
 
     session.phase = "test";
     saveSession(harnessConfig, session);
-    log(harnessConfig, session, formatPlatingStartLog(harnessConfig.testCommands));
-    const testResult = ports.runTests(parentPlatingConfig);
+    log(harnessConfig, session, formatPlatingStartLog(platingCourseLabels(harnessConfig)));
+    const testResult = await ports.runTests(parentPlatingConfig);
     if (testResult.exitCode !== 0) {
       const failed = parseFailedCourseFromCombined(testResult.combined);
       if (failed) {

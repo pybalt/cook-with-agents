@@ -159,7 +159,14 @@ export function truncatePipelineCombined(
 export function runCoursePipeline(
   courses: readonly Course[],
   ctx: CourseContext,
-): TestResult {
+): Promise<TestResult> {
+  return runCoursePipelineAsync(courses, ctx);
+}
+
+async function runCoursePipelineAsync(
+  courses: readonly Course[],
+  ctx: CourseContext,
+): Promise<TestResult> {
   if (courses.length === 0) {
     return { exitCode: 0, stdout: "", stderr: "", combined: "" };
   }
@@ -170,7 +177,7 @@ export function runCoursePipeline(
 
   for (let i = 0; i < courses.length; i++) {
     const course = courses[i]!;
-    const courseResult = course.execute(ctx);
+    const courseResult = await course.execute(ctx);
     const testResult = courseResultToTestResult(courseResult);
     pipelineCourses.push({ command: course.label, result: testResult });
     if (courseResultFailed(courseResult)) {
