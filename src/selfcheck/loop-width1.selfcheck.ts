@@ -453,10 +453,14 @@ async function runWidth1MergeChainMatrix(): Promise<void> {
       }
       assert(mergeOutcome.scope === "parent", `${parentCase.label}: should scope parent`);
       assert(trackers.mergeCalled, `${parentCase.label}: must keep already-merged parent progress`);
-      assert(!trackers.removeChildCalled, `${parentCase.label}: must keep child after merge`);
+      assert(trackers.removeChildCalled, `${parentCase.label}: must delete child after child merge audit PASS`);
       assert(
-        session.childWorktreePaths?.alpha === child.path,
-        `${parentCase.label}: must retain child path`,
+        session.childWorktreePaths?.alpha === undefined,
+        `${parentCase.label}: child path cleared after merge`,
+      );
+      assert(
+        !!session.mergedRankStepIds?.includes("alpha"),
+        `${parentCase.label}: merged marker must be recorded after child merge`,
       );
       assert((session.recoveryNotes?.length ?? 0) > 0, `${parentCase.label}: should set recoveryNotes`);
       handleWidth1CookOutcome(

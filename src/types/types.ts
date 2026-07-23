@@ -55,6 +55,7 @@ export interface SessionState {
   parentWorktreePath?: string;
   childWorktreePaths?: Record<string, string>;
   cookedRankStepIds?: string[];
+  mergedRankStepIds?: string[];
   currentRankId?: string;
   currentRankStepIds?: string[];
   mergeAuditNotes?: string;

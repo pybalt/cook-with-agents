@@ -63,6 +63,7 @@ import {
   runParallelContinueRank,
   runParallelFixRank,
   runParallelImplementRank,
+  scrubOrphanRankChildren,
   type ParallelCookOutcome,
 } from "./rank-parallel.js";
 import { handleWidth1CookOutcome, escalateMergeAuditFixAttempts } from "./width1-cook-outcome.js";
@@ -530,6 +531,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           saveSession(config, session);
           log(config, session, "force restart of failed slice");
         } else if (session.phase === "recovery") {
+          scrubOrphanRankChildren(sourceCheckout, config, session, rankDeps);
           session.phase = "plan";
           session.fixAttempts = 0;
           saveSession(config, session);
@@ -666,11 +668,12 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         if (earlyExit !== null) return earlyExit;
 
         if (session.phase === "recovery") {
-          log(config, session, "recovery — chef replanning with prior notes");
+          scrubOrphanRankChildren(sourceCheckout, config, session, rankDepsWithShutdown);
           session.phase = "plan";
           session.fixAttempts = 0;
           loopEntry = "new-slice";
           saveSession(config, session);
+          log(config, session, "recovery — chef replanning with prior notes");
         }
 
         if (loopEntry === "new-slice") {

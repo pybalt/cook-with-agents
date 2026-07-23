@@ -9,6 +9,7 @@ import {
   readPlanMarkdown,
   recordChildWorktreePath,
   recordCookedRankStep,
+  recordMergedRankStep,
   saveSession,
   sessionDir,
   setCurrentRankStep,
@@ -106,6 +107,34 @@ export function listActiveRankStepIds(session: SessionState): string[] {
 export function listOrphanChildStepIds(session: SessionState): string[] {
   const active = new Set(listActiveRankStepIds(session));
   return Object.keys(session.childWorktreePaths ?? {}).filter((stepId) => !active.has(stepId));
+}
+
+const worktreeQueues = new Map<string, Promise<unknown>>();
+
+function enqueueWorktreeOp<T>(sessionId: string, op: () => Promise<T>): Promise<T> {
+  const previous = worktreeQueues.get(sessionId) ?? Promise.resolve();
+  const next = previous.then(op, op);
+  worktreeQueues.set(
+    sessionId,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
+export function scrubOrphanRankChildren(
+  sourceCheckout: string,
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  deps: RankParallelDeps = {},
+): string[] {
+  const orphans = listOrphanChildStepIds(session);
+  if (orphans.length === 0) {
+    return [];
+  }
+  return removeOrphanRankChildren(sourceCheckout, harnessConfig, session, orphans, deps);
 }
 
 export function removeOrphanRankChildren(
@@ -257,6 +286,7 @@ function removeMergedChildren(
   const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
   for (const stepId of stepIds) {
     worktrees.removeChildWorktree(ctx, stepId);
+    recordMergedRankStep(session, stepId);
     clearChildWorktreePath(session, stepId);
   }
 }
@@ -289,7 +319,6 @@ export async function runSerializedChildMerges(
   stepIds: readonly string[],
   deps: RankParallelDeps = {},
 ): Promise<ChildMergeOutcome> {
-  const mergedStepIds: string[] = [];
   for (const stepId of stepIds) {
     const outcome = await runChildAuditAndMerge(
       sourceCheckout,
@@ -299,18 +328,10 @@ export async function runSerializedChildMerges(
       deps,
     );
     if (outcome.type !== "merged") {
-      if (mergedStepIds.length > 0) {
-        removeMergedChildren(
-          sourceCheckout,
-          harnessConfig,
-          session,
-          mergedStepIds,
-          deps,
-        );
-      }
       return outcome;
     }
-    mergedStepIds.push(stepId);
+    removeMergedChildren(sourceCheckout, harnessConfig, session, [stepId], deps);
+    saveSession(harnessConfig, session);
   }
   return { type: "merged" };
 }
@@ -389,43 +410,33 @@ export async function ensureRankChildWorktree(
   stepId: string,
   deps: RankParallelDeps = {},
 ): Promise<ChildWorktreeRef> {
-  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
-  const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
-  const child = worktrees.ensureChildWorktree(ctx, stepId);
-  recordChildWorktreePath(session, stepId, child.path);
-  saveSession(harnessConfig, session);
-  return child;
+  return enqueueWorktreeOp(session.sessionId, async () => {
+    const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+    const child = worktrees.ensureChildWorktree(ctx, stepId);
+    recordChildWorktreePath(session, stepId, child.path);
+    saveSession(harnessConfig, session);
+    return child;
+  });
 }
 
-async function runCookInChild(
-  sourceCheckout: string,
+type CookSendOutcome =
+  | { type: "blocked"; output: string }
+  | { type: "cancelled" }
+  | { type: "transport-exhausted"; stepId: string }
+  | { type: "cook-failed"; stepId: string; detail: string }
+  | { type: "send-done"; stepId: string; childPath: string };
+
+async function runCookSendInChild(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepId: string,
-  createCook: (cwd: string, stepId: string) => CookPort,
+  childPath: string,
+  childCook: CookPort,
   promptForStep: (stepId: string) => string,
   deps: RankParallelDeps,
   logLabel: "implement" | "fix",
-): Promise<CookPreface> {
-  let child: ChildWorktreeRef;
-  try {
-    child = await ensureRankChildWorktree(
-      sourceCheckout,
-      harnessConfig,
-      session,
-      stepId,
-      deps,
-    );
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    appendRecoveryNotes(
-      session,
-      `Rank child worktree ensure failed for step "${stepId}": ${detail}`,
-    );
-    saveSession(harnessConfig, session);
-    return { type: "cook-failed", stepId, detail };
-  }
-
+): Promise<CookSendOutcome> {
   if (deps.isShutdownRequested?.()) {
     return { type: "cancelled" };
   }
@@ -435,7 +446,6 @@ async function runCookInChild(
     session,
     `rank wave — ${logLabel === "implement" ? "cooking" : "fixing"} step ${stepId} in child worktree`,
   );
-  const childCook = createCook(child.path, stepId);
   try {
     const sendResult = await runWithTransportRetry(
       harnessConfig,
@@ -465,8 +475,18 @@ async function runCookInChild(
     return { type: "cancelled" };
   }
 
+  return { type: "send-done", stepId, childPath };
+}
+
+async function finalizeCookInChild(
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  stepId: string,
+  childPath: string,
+  logLabel: "implement" | "fix",
+): Promise<CookPreface> {
   try {
-    commitChildWorktreeIfDirty(child.path, stepId);
+    commitChildWorktreeIfDirty(childPath, stepId);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     appendRecoveryNotes(
@@ -477,9 +497,27 @@ async function runCookInChild(
     return { type: "cook-failed", stepId, detail };
   }
 
-  recordCookedRankStep(session, stepId);
-  saveSession(harnessConfig, session);
-  return { type: "cook-done", stepId, childPath: child.path };
+  return enqueueWorktreeOp(session.sessionId, async () => {
+    recordCookedRankStep(session, stepId);
+    saveSession(harnessConfig, session);
+    return { type: "cook-done", stepId, childPath };
+  });
+}
+
+function mapCookSendToPreface(sendOutcome: CookSendOutcome): CookPreface | null {
+  if (sendOutcome.type === "send-done") {
+    return null;
+  }
+  if (sendOutcome.type === "blocked") {
+    return { type: "blocked", output: sendOutcome.output };
+  }
+  if (sendOutcome.type === "cancelled") {
+    return { type: "cancelled" };
+  }
+  if (sendOutcome.type === "cook-failed") {
+    return { type: "cook-failed", stepId: sendOutcome.stepId, detail: sendOutcome.detail };
+  }
+  return { type: "transport-exhausted", stepId: sendOutcome.stepId };
 }
 
 function mapCookPrefaceToOutcome(preface: CookPreface): ParallelCookOutcome | null {
@@ -528,20 +566,26 @@ function mapMergeOutcomeToCookOutcome(
   }
 }
 
-function listStepsNeedingCook(
+export function listStepsNeedingCook(
   session: SessionState,
   waveStepIds: readonly string[],
 ): string[] {
   const cooked = new Set(session.cookedRankStepIds ?? []);
-  return waveStepIds.filter((stepId) => !cooked.has(stepId));
+  const merged = new Set(session.mergedRankStepIds ?? []);
+  return waveStepIds.filter((stepId) => !cooked.has(stepId) && !merged.has(stepId));
 }
 
-function listStepsReadyToMerge(
+export function listStepsReadyToMerge(
   session: SessionState,
   waveStepIds: readonly string[],
 ): string[] {
   const cooked = new Set(session.cookedRankStepIds ?? []);
-  return waveStepIds.filter((stepId) => cooked.has(stepId));
+  const merged = new Set(session.mergedRankStepIds ?? []);
+  const childPaths = session.childWorktreePaths ?? {};
+  return waveStepIds.filter(
+    (stepId) =>
+      cooked.has(stepId) && !merged.has(stepId) && childPaths[stepId] !== undefined,
+  );
 }
 
 async function runParallelCooks(
@@ -563,37 +607,41 @@ async function runParallelCooks(
     return { type: "all-done", cookedStepIds };
   }
 
-  if (stepIds.length === 1) {
-    const preface = await runCookInChild(
-      sourceCheckout,
-      harnessConfig,
-      session,
-      stepIds[0]!,
-      createCook,
-      promptForStep,
-      deps,
-      logLabel,
-    );
-    const early = mapCookPrefaceToOutcome(preface);
-    if (early !== null) {
-      return { type: "early", outcome: early };
+  const childByStep = new Map<string, { path: string; cook: CookPort }>();
+  for (const stepId of stepIds) {
+    let child: ChildWorktreeRef;
+    try {
+      child = await ensureRankChildWorktree(
+        sourceCheckout,
+        harnessConfig,
+        session,
+        stepId,
+        deps,
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      appendRecoveryNotes(
+        session,
+        `Rank child worktree ensure failed for step "${stepId}": ${detail}`,
+      );
+      saveSession(harnessConfig, session);
+      return { type: "early", outcome: { type: "cook-failed", stepId } };
     }
-    if (preface.type !== "cook-done") {
+    if (deps.isShutdownRequested?.()) {
       return { type: "early", outcome: { type: "cancelled" } };
     }
-    cookedStepIds.push(preface.stepId);
-    return { type: "all-done", cookedStepIds };
+    childByStep.set(stepId, { path: child.path, cook: createCook(child.path, stepId) });
   }
 
-  const results = await Promise.all(
-    stepIds.map(async (stepId) => {
+  const sendOutcomes = await Promise.all(
+    [...childByStep.entries()].map(async ([stepId, { path, cook }]) => {
       try {
-        return await runCookInChild(
-          sourceCheckout,
+        return await runCookSendInChild(
           harnessConfig,
           session,
           stepId,
-          createCook,
+          path,
+          cook,
           promptForStep,
           deps,
           logLabel,
@@ -610,7 +658,29 @@ async function runParallelCooks(
     }),
   );
 
-  for (const preface of results) {
+  for (const sendOutcome of sendOutcomes) {
+    const early = mapCookSendToPreface(sendOutcome);
+    if (early !== null) {
+      return { type: "early", outcome: mapCookPrefaceToOutcome(early)! };
+    }
+  }
+
+  const finalizeOutcomes = await Promise.all(
+    sendOutcomes.map(async (sendOutcome) => {
+      if (sendOutcome.type !== "send-done") {
+        return { type: "cancelled" as const };
+      }
+      return finalizeCookInChild(
+        harnessConfig,
+        session,
+        sendOutcome.stepId,
+        sendOutcome.childPath,
+        logLabel,
+      );
+    }),
+  );
+
+  for (const preface of finalizeOutcomes) {
     const early = mapCookPrefaceToOutcome(preface);
     if (early !== null) {
       return { type: "early", outcome: early };
@@ -688,6 +758,8 @@ export async function runParallelImplementRank(
   promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
+  scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, deps);
+
   const planMarkdown = readPlanMarkdown(harnessConfig, session);
   const wave = selectParallelReadyWave(planMarkdown, harnessConfig.maxParallelSteps);
   if (wave.length === 0) {

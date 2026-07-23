@@ -427,13 +427,11 @@ export function recordChildWorktreePath(
 
 export function clearChildWorktreePath(session: SessionState, stepId: string): void {
   if (!session.childWorktreePaths?.[stepId]) {
-    clearCookedRankStep(session, stepId);
     return;
   }
   const next = { ...session.childWorktreePaths };
   delete next[stepId];
   session.childWorktreePaths = Object.keys(next).length > 0 ? next : undefined;
-  clearCookedRankStep(session, stepId);
 }
 
 export function recordCookedRankStep(session: SessionState, stepId: string): void {
@@ -463,6 +461,35 @@ export function clearCookedRankSteps(
   const drop = new Set(stepIds);
   const next = (session.cookedRankStepIds ?? []).filter((id) => !drop.has(id));
   session.cookedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function recordMergedRankStep(session: SessionState, stepId: string): void {
+  const existing = session.mergedRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.mergedRankStepIds = [...existing, stepId];
+}
+
+export function clearMergedRankStep(session: SessionState, stepId: string): void {
+  if (!session.mergedRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.mergedRankStepIds.filter((id) => id !== stepId);
+  session.mergedRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearMergedRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.mergedRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.mergedRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.mergedRankStepIds = next.length > 0 ? next : undefined;
 }
 
 export function recordExecutorAgentId(
@@ -511,6 +538,7 @@ export function clearCurrentRankWave(session: SessionState): void {
     session.currentRankStepIds ??
     (session.currentRankId ? [session.currentRankId] : []);
   clearCookedRankSteps(session, waveIds);
+  clearMergedRankSteps(session, waveIds);
   session.currentRankStepIds = undefined;
   session.currentRankId = undefined;
 }

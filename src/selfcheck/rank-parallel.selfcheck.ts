@@ -28,6 +28,8 @@ import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   buildWorktreeContext,
   listOrphanChildStepIds,
+  listStepsNeedingCook,
+  listStepsReadyToMerge,
   openDishParentWorktree,
   removeOrphanRankChildren,
   runParallelContinueRank,
@@ -35,6 +37,7 @@ import {
   runParallelImplementRank,
   runSerializedChildMerges,
   runWaveMergeChain,
+  scrubOrphanRankChildren,
   selectParallelReadyWave,
   type RankParallelDeps,
 } from "../loop/rank-parallel.js";
@@ -515,6 +518,7 @@ async function runPartialWaveChildFixSelfcheck(): Promise<void> {
       const left = ensureChildWorktree(ctx, "left", git);
       const right = ensureChildWorktree(ctx, "right", git);
       session.childWorktreePaths = { left: left.path, right: right.path };
+      session.cookedRankStepIds = ["left", "right"];
       setCurrentRankStepIds(session, ["left", "right"]);
       saveSession(config, session);
 
@@ -536,6 +540,14 @@ async function runPartialWaveChildFixSelfcheck(): Promise<void> {
       assert(
         session.childWorktreePaths?.left === undefined,
         `${testCase.label}: PASS child should be deleted after merge`,
+      );
+      assert(
+        !!session.cookedRankStepIds?.includes("left"),
+        `${testCase.label}: cooked marker must survive child delete after merge`,
+      );
+      assert(
+        !!session.mergedRankStepIds?.includes("left"),
+        `${testCase.label}: merged marker must be recorded after PASS merge`,
       );
       assert(
         session.childWorktreePaths?.right === right.path,
@@ -574,6 +586,7 @@ async function runPartialWaveFixPlateCompletionSelfcheck(): Promise<void> {
     const left = ensureChildWorktree(ctx, "left", git);
     const right = ensureChildWorktree(ctx, "right", git);
     session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left", "right"];
     setCurrentRankStepIds(session, ["left", "right"]);
     saveSession(config, session);
 
@@ -666,6 +679,7 @@ async function runPartialWaveRollbackSelfcheck(): Promise<void> {
     const left = ensureChildWorktree(ctx, "left", git);
     const right = ensureChildWorktree(ctx, "right", git);
     session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left", "right"];
     setCurrentRankStepIds(session, ["left", "right"]);
     saveSession(config, session);
 
@@ -723,6 +737,7 @@ async function runPartialWaveParentFixSelfcheck(): Promise<void> {
     const left = ensureChildWorktree(ctx, "left", git);
     const right = ensureChildWorktree(ctx, "right", git);
     session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left", "right"];
     setCurrentRankStepIds(session, ["left", "right"]);
     saveSession(config, session);
 
@@ -743,12 +758,17 @@ async function runPartialWaveParentFixSelfcheck(): Promise<void> {
     assert(mergeOutcome.scope === "parent", "parent FIX: should scope parent");
     assert(mergeCallCount === 2, "parent FIX: must keep already-merged parent progress");
     assert(
-      session.childWorktreePaths?.left === left.path,
-      "parent FIX: must retain left child path",
+      session.childWorktreePaths?.left === undefined,
+      "parent FIX: left child path cleared after child merge",
     );
     assert(
-      session.childWorktreePaths?.right === right.path,
-      "parent FIX: must retain right child path",
+      session.childWorktreePaths?.right === undefined,
+      "parent FIX: right child path cleared after child merge",
+    );
+    assert(
+      !!session.mergedRankStepIds?.includes("left") &&
+        !!session.mergedRankStepIds?.includes("right"),
+      "parent FIX: merged markers must be recorded for wave children",
     );
     assert((session.recoveryNotes?.length ?? 0) > 0, "parent FIX: should set recoveryNotes");
 
@@ -964,16 +984,220 @@ async function runShutdownCancelParallelCooksSelfcheck(): Promise<void> {
   });
 }
 
+function runStepListHelpersSelfcheck(): void {
+  const session = {
+    sessionId: "test",
+    spec: "",
+    phase: "rank" as const,
+    iteration: 0,
+    sliceIndex: 0,
+    fixAttempts: 0,
+    startedAt: "",
+    updatedAt: "",
+    currentRankStepIds: ["left", "right"],
+    cookedRankStepIds: ["left", "right"],
+    mergedRankStepIds: ["left"],
+    childWorktreePaths: { right: "/tmp/step-right" },
+  };
+
+  assert(
+    listStepsNeedingCook(session, ["left", "right"]).length === 0,
+    "listStepsNeedingCook should exclude cooked and merged steps",
+  );
+  assert(
+    listStepsReadyToMerge(session, ["left", "right"]).join(",") === "right",
+    "listStepsReadyToMerge should require cooked, child path, and not merged",
+  );
+  assert(
+    listStepsReadyToMerge(session, ["left"]).length === 0,
+    "merged step without child path must not be ready to merge",
+  );
+
+  const uncookedRight = {
+    ...session,
+    cookedRankStepIds: ["left"],
+    mergedRankStepIds: ["left"],
+    childWorktreePaths: { right: "/tmp/step-right" },
+  };
+  assert(
+    listStepsNeedingCook(uncookedRight, ["left", "right"]).join(",") === "right",
+    "listStepsNeedingCook should include uncooked steps not yet merged",
+  );
+}
+
+async function runWorktreeSerializeOrderSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    let concurrentEnsures = 0;
+    let maxConcurrentEnsures = 0;
+    const ensureOrder: string[] = [];
+
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => {
+          ensureOrder.push(`start:${stepId}`);
+          concurrentEnsures += 1;
+          maxConcurrentEnsures = Math.max(maxConcurrentEnsures, concurrentEnsures);
+          const child = ensureChildWorktree(ctx, stepId, git);
+          concurrentEnsures -= 1;
+          ensureOrder.push(`end:${stepId}`);
+          return child;
+        },
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+
+    const createCook = (): CookPort => ({
+      async send() {
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    await runParallelImplementRank(
+      sourceCheckout,
+      config,
+      session,
+      createCook,
+      (stepId) => buildImplementPromptForStep(config, session, stepId, {
+        specPath: pathFor(config, session.sessionId, "SPEC.md"),
+        planPath: pathFor(config, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+      }),
+      deps,
+    );
+
+    assert(maxConcurrentEnsures === 1, "child worktree ensure must be serialized per dish");
+    assert(
+      ensureOrder.indexOf("end:left") < ensureOrder.indexOf("start:right"),
+      "child worktree ensure should complete one before starting the next",
+    );
+  });
+}
+
+async function runMidRankResumeAfterMergedDeletedSelfcheck(): Promise<void> {
+  const phases = ["rank", "merge-audit"] as const;
+
+  for (const phase of phases) {
+    await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+      const mergeOrder: string[] = [];
+      const deps: RankParallelDeps = {
+        worktrees: {
+          ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+          ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+          mergeChildIntoParent: (ctx, stepId) => {
+            mergeOrder.push(stepId);
+            mergeChildIntoParent(ctx, stepId, git);
+          },
+          removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        },
+        mergeAudit: {
+          runChildMergeAudit: stubChildMergeAudit,
+          runParentMergeAudit: stubParentMergeAudit,
+        },
+      };
+
+      openDishParentWorktree(sourceCheckout, config, session, deps);
+      const ctx = buildWorktreeContext(sourceCheckout, config, session);
+      const right = ensureChildWorktree(ctx, "right", git);
+      session.childWorktreePaths = { right: right.path };
+      session.cookedRankStepIds = ["left", "right"];
+      session.mergedRankStepIds = ["left"];
+      setCurrentRankStepIds(session, ["left", "right"]);
+      session.phase = phase;
+      saveSession(config, session);
+
+      let cookCalls = 0;
+      const createCook = (): CookPort => ({
+        async send() {
+          cookCalls += 1;
+          return "implemented";
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      });
+
+      const outcome = await runParallelContinueRank(
+        sourceCheckout,
+        config,
+        session,
+        createCook,
+        (stepId) => buildImplementPromptForStep(config, session, stepId, {
+          specPath: pathFor(config, session.sessionId, "SPEC.md"),
+          planPath: pathFor(config, session.sessionId, "PLAN.md"),
+          reviewPath: pathFor(config, session.sessionId, "REVIEW.md"),
+        }),
+        deps,
+      );
+
+      assert(
+        outcome.type === "implemented",
+        `${phase}: continue-rank after merged child should finish wave, got ${outcome.type}`,
+      );
+      assert(cookCalls === 0, `${phase}: merged step must not be cooked again on resume`);
+      assert(mergeOrder.join(",") === "right", `${phase}: only remaining child should merge`);
+      assert(
+        session.cookedRankStepIds?.includes("left"),
+        `${phase}: cooked marker must survive child delete after merge`,
+      );
+      assert(
+        session.mergedRankStepIds?.includes("left"),
+        `${phase}: merged marker must persist after child delete`,
+      );
+    });
+  }
+}
+
+async function runRecoveryOrphanScrubSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const stale = ensureChildWorktree(ctx, "stale", git);
+    const active = ensureChildWorktree(ctx, "left", git);
+    session.childWorktreePaths = { stale: stale.path, left: active.path };
+    setCurrentRankStepIds(session, ["left", "right"]);
+    session.phase = "recovery";
+    saveSession(config, session);
+
+    const removed = scrubOrphanRankChildren(sourceCheckout, config, session, deps);
+    assert(removed.includes("stale"), "recovery scrub should remove orphan children");
+    assert(!existsSync(stale.path), "orphan worktree path should be removed on recovery scrub");
+    assert(session.childWorktreePaths?.left === active.path, "active wave child must be kept");
+    assert(session.phase === "recovery", "recovery scrub must leave session resumable");
+  });
+}
+
 async function runRankParallelSelfcheck(): Promise<void> {
   runLoopKitchenSdkImportBoundary();
   runWaveCapSelfcheck();
+  runStepListHelpersSelfcheck();
+  await runWorktreeSerializeOrderSelfcheck();
   await runDistinctChildPathsSelfcheck();
   await runSerializedMergeOrderSelfcheck();
   await runMidRankResumeSelfcheck();
+  await runMidRankResumeAfterMergedDeletedSelfcheck();
   await runDistinctAgentSessionsSelfcheck();
   await runPerStepPromptAssignmentSelfcheck();
   await runPostPlateWaveCompletionSelfcheck();
   await runOrphanCleanupSelfcheck();
+  await runRecoveryOrphanScrubSelfcheck();
   await runPartialWaveChildFixSelfcheck();
   await runPartialWaveFixPlateCompletionSelfcheck();
   await runPartialWaveRollbackSelfcheck();
