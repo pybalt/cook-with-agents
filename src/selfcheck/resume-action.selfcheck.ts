@@ -29,13 +29,31 @@ function runResumeActionSelfcheck(): void {
     "implement should run new-slice",
   );
 
-  for (const phase of ["test", "review", "fix"] as const) {
+  for (const phase of ["test", "review"] as const) {
     const action = resolveResumeAction({ phase, force: false, failureMessage });
     assert(
       action.type === "run" && action.entry === "test-cycle",
       `${phase} should run test-cycle`,
     );
   }
+
+  const fixWithoutChild = resolveResumeAction({ phase: "fix", force: false, failureMessage });
+  assert(
+    fixWithoutChild.type === "run" && fixWithoutChild.entry === "test-cycle",
+    "fix without active child should run test-cycle",
+  );
+
+  const fixOnChild = resolveResumeAction({
+    phase: "fix",
+    force: false,
+    failureMessage,
+    currentRankId: "alpha",
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    fixOnChild.type === "run" && fixOnChild.entry === "fix-on-child",
+    "fix with active child should run fix-on-child",
+  );
 
   const done = resolveResumeAction({ phase: "done", force: false, failureMessage });
   assert(done.type === "exit" && done.exitCode === 0, "done should exit 0");
@@ -50,6 +68,24 @@ function runResumeActionSelfcheck(): void {
   assert(
     forced.type === "run" && forced.entry === "new-slice",
     "failed with --force should restart new-slice",
+  );
+
+  const recovery = resolveResumeAction({ phase: "recovery", force: false, failureMessage });
+  assert(
+    recovery.type === "run" && recovery.entry === "new-slice",
+    "recovery should resume into replan without --force",
+  );
+
+  const midRank = resolveResumeAction({
+    phase: "rank",
+    force: false,
+    failureMessage,
+    currentRankStepIds: ["alpha", "beta"],
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    midRank.type === "run" && midRank.entry === "continue-rank",
+    "rank phase with active wave should continue-rank",
   );
 
   const blocked = formatResumeFailureMessage(

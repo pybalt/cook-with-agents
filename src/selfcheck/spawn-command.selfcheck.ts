@@ -1,5 +1,5 @@
 import { parseTestCommandArgv } from "../config/config.js";
-import { spawnCommandSync } from "../plating/spawn-command.js";
+import { COMMAND_TIMEOUT_MS, spawnCommandSync } from "../plating/spawn-command.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -19,6 +19,8 @@ function assertThrows(fn: () => void, label: string): void {
 }
 
 function runSpawnCommandSelfcheck(): void {
+  assert(COMMAND_TIMEOUT_MS > 0, "COMMAND_TIMEOUT_MS must be positive");
+
   assert(
     JSON.stringify(parseTestCommandArgv("npm run typecheck")) ===
       JSON.stringify(["npm", "run", "typecheck"]),

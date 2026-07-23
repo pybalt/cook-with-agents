@@ -1,13 +1,15 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import type { GrillConfig } from "../types/types.js";
+import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   assertSafeSessionId,
   isSafeSessionId,
   listSessions,
+  loadSession,
   pathFor,
   pruneSessions,
+  saveSession,
   sessionDir,
   dishesRoot,
   harnessRelativePath,
@@ -45,8 +47,11 @@ const testConfig: GrillConfig = {
   kitchenDir: ".kitchen",
   testCommand: "true",
   testCommands: ["true"],
+  platingCourses: [{ kind: "command", command: "true" }],
   maxIterations: 1,
   maxFixAttemptsPerSlice: 1,
+  maxParallelSteps: 4,
+  maxTransportRetries: 3,
   persistExecutorSession: true,
   sessionTtlDays: 15,
   maxSessions: 10,
@@ -150,6 +155,82 @@ function runStateSelfcheck(): void {
       `.kitchen/dishes/${SAFE_ID}/PLAN.md`,
     "harnessRelativePath should use dishes layout",
   );
+
+  const legacySessionDir = mkdtempSync(join(tmpdir(), "grill-legacy-session-"));
+  try {
+    const legacyConfig: GrillConfig = {
+      ...testConfig,
+      cwd: legacySessionDir,
+      kitchenDir: ".kitchen-legacy",
+    };
+    const legacyState: SessionState = {
+      sessionId: SAFE_ID,
+      spec: "legacy spec",
+      phase: "plan",
+      iteration: 0,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    mkdirSync(sessionDir(legacyConfig, SAFE_ID), { recursive: true });
+    writeFileSync(
+      pathFor(legacyConfig, SAFE_ID, "session.json"),
+      JSON.stringify(legacyState),
+    );
+    writeCurrentSessionId(legacyConfig, SAFE_ID);
+    const loaded = loadSession(legacyConfig);
+    assert(loaded !== null, "legacy session should load");
+    const session = loaded!;
+    assert(session.parentWorktreePath === undefined, "legacy session parentWorktreePath should be absent");
+    assert(session.childWorktreePaths === undefined, "legacy session childWorktreePaths should be absent");
+    assert(session.currentRankId === undefined, "legacy session currentRankId should be absent");
+    assert(session.mergeAuditNotes === undefined, "legacy session mergeAuditNotes should be absent");
+    assert(session.recoveryNotes === undefined, "legacy session recoveryNotes should be absent");
+    assert(session.serviceSummaryPath === undefined, "legacy session serviceSummaryPath should be absent");
+
+    const extendedState: SessionState = {
+      ...legacyState,
+      parentWorktreePath: ".kitchen/dishes/x/trees/parent",
+      childWorktreePaths: { types: ".kitchen/dishes/x/trees/step-types" },
+      currentRankId: "rank-1",
+      mergeAuditNotes: "child audit passed",
+      recoveryNotes: "replan after plate fail",
+      serviceSummaryPath: ".kitchen/dishes/x/SUMMARY.md",
+      sourceCheckoutPath: "/tmp/source-checkout",
+    };
+    saveSession(legacyConfig, extendedState);
+    const persisted = JSON.parse(
+      readFileSync(pathFor(legacyConfig, SAFE_ID, "session.json"), "utf8"),
+    ) as SessionState;
+    assert(
+      persisted.parentWorktreePath === extendedState.parentWorktreePath,
+      "extended session should persist parentWorktreePath",
+    );
+    assert(
+      persisted.childWorktreePaths?.types === ".kitchen/dishes/x/trees/step-types",
+      "extended session should persist childWorktreePaths",
+    );
+    assert(persisted.currentRankId === "rank-1", "extended session should persist currentRankId");
+    assert(
+      persisted.mergeAuditNotes === "child audit passed",
+      "extended session should persist mergeAuditNotes",
+    );
+    assert(
+      persisted.recoveryNotes === "replan after plate fail",
+      "extended session should persist recoveryNotes",
+    );
+    assert(
+      persisted.serviceSummaryPath === ".kitchen/dishes/x/SUMMARY.md",
+      "extended session should persist serviceSummaryPath",
+    );
+    assert(
+      persisted.sourceCheckoutPath === "/tmp/source-checkout",
+      "extended session should persist sourceCheckoutPath",
+    );
+  } finally {
+    rmSync(legacySessionDir, { recursive: true, force: true });
+  }
 
   runPruneSelfcheck();
 }

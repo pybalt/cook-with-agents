@@ -2,6 +2,8 @@
 import { loadConfig, printHelp } from "./config/config.js";
 import { runGrillLoop } from "./loop/loop.js";
 import { printDishes, printStatus } from "./cli/sessions-cli.js";
+import { runWaitCommand } from "./cli/wait-cli.js";
+import { runIntegrateCommand } from "./cli/integrate-cli.js";
 
 async function main(): Promise<void> {
   const config = loadConfig(process.argv.slice(2));
@@ -22,6 +24,16 @@ async function main(): Promise<void> {
       process.exit(exitCode);
     }
     return;
+  }
+
+  if (config.command === "wait") {
+    const exitCode = await runWaitCommand(config);
+    process.exit(exitCode);
+  }
+
+  if (config.command === "integrate") {
+    const exitCode = runIntegrateCommand(config);
+    process.exit(exitCode);
   }
 
   console.log(
