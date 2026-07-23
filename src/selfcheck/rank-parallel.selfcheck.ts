@@ -27,6 +27,7 @@ import {
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   buildWorktreeContext,
+  ensureRankChildWorktree,
   listOrphanChildStepIds,
   listStepsNeedingCook,
   listStepsReadyToMerge,
@@ -423,7 +424,7 @@ async function runOrphanCleanupSelfcheck(): Promise<void> {
     assert(orphans.includes("stale"), "stale child should be listed as orphan");
     assert(!orphans.includes("left"), "active rank child should not be orphan");
 
-    const removed = removeOrphanRankChildren(sourceCheckout, config, session, orphans, deps);
+    const removed = await removeOrphanRankChildren(sourceCheckout, config, session, orphans, deps);
     assert(removed.includes("stale"), "orphan cleanup should remove stale child");
     assert(!existsSync(stale.path), "stale child worktree path should be removed");
     assert(existsSync(parentPath), "parent worktree must remain after orphan cleanup");
@@ -978,7 +979,7 @@ async function runShutdownCancelParallelCooksSelfcheck(): Promise<void> {
     saveSession(config, session);
     const staleOrphans = listOrphanChildStepIds(session);
     assert(staleOrphans.includes("stale"), "stale child outside active wave should be orphan");
-    const removed = removeOrphanRankChildren(sourceCheckout, config, session, staleOrphans, deps);
+    const removed = await removeOrphanRankChildren(sourceCheckout, config, session, staleOrphans, deps);
     assert(removed.includes("stale"), "shutdown cleanup path should remove orphan children");
     assert(!existsSync(stale.path), "orphan child worktree should be removed on cleanup");
   });
@@ -1027,24 +1028,30 @@ function runStepListHelpersSelfcheck(): void {
 
 async function runWorktreeSerializeOrderSelfcheck(): Promise<void> {
   await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
-    let concurrentEnsures = 0;
-    let maxConcurrentEnsures = 0;
+    let concurrentOps = 0;
+    let maxConcurrentOps = 0;
     const ensureOrder: string[] = [];
+
+    const trackOp = <T>(label: string, fn: () => T): T => {
+      ensureOrder.push(`start:${label}`);
+      concurrentOps += 1;
+      maxConcurrentOps = Math.max(maxConcurrentOps, concurrentOps);
+      try {
+        return fn();
+      } finally {
+        concurrentOps -= 1;
+        ensureOrder.push(`end:${label}`);
+      }
+    };
 
     const deps: RankParallelDeps = {
       worktrees: {
         ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
-        ensureChildWorktree: (ctx, stepId) => {
-          ensureOrder.push(`start:${stepId}`);
-          concurrentEnsures += 1;
-          maxConcurrentEnsures = Math.max(maxConcurrentEnsures, concurrentEnsures);
-          const child = ensureChildWorktree(ctx, stepId, git);
-          concurrentEnsures -= 1;
-          ensureOrder.push(`end:${stepId}`);
-          return child;
-        },
+        ensureChildWorktree: (ctx, stepId) =>
+          trackOp(`ensure:${stepId}`, () => ensureChildWorktree(ctx, stepId, git)),
         mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
-        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) =>
+          trackOp(`remove:${stepId}`, () => removeChildWorktree(ctx, stepId, git)),
       },
       mergeAudit: {
         runChildMergeAudit: stubChildMergeAudit,
@@ -1075,10 +1082,42 @@ async function runWorktreeSerializeOrderSelfcheck(): Promise<void> {
       deps,
     );
 
-    assert(maxConcurrentEnsures === 1, "child worktree ensure must be serialized per dish");
+    assert(maxConcurrentOps === 1, "child worktree ensure must be serialized per dish");
     assert(
-      ensureOrder.indexOf("end:left") < ensureOrder.indexOf("start:right"),
+      ensureOrder.indexOf("end:ensure:left") < ensureOrder.indexOf("start:ensure:right"),
       "child worktree ensure should complete one before starting the next",
+    );
+
+    const resumeSession = initSession(config, "rank parallel serialize remove");
+    writeFileSync(pathFor(config, resumeSession.sessionId, "PLAN.md"), PARALLEL_PLAN);
+    openDishParentWorktree(sourceCheckout, config, resumeSession, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, resumeSession);
+    const stale = ensureChildWorktree(ctx, "stale", git);
+    resumeSession.childWorktreePaths = { stale: stale.path };
+    setCurrentRankStepIds(resumeSession, ["left", "right"]);
+    saveSession(config, resumeSession);
+
+    concurrentOps = 0;
+    maxConcurrentOps = 0;
+    ensureOrder.length = 0;
+
+    await Promise.all([
+      ensureRankChildWorktree(sourceCheckout, config, resumeSession, "left", deps),
+      removeOrphanRankChildren(sourceCheckout, config, resumeSession, ["stale"], deps),
+      ensureRankChildWorktree(sourceCheckout, config, resumeSession, "right", deps),
+    ]);
+
+    assert(maxConcurrentOps === 1, "child worktree ensure and remove must be serialized per dish");
+    assert(
+      ensureOrder.every((entry, index, order) => {
+        if (!entry.startsWith("start:")) {
+          return true;
+        }
+        const label = entry.slice("start:".length);
+        const endIndex = order.indexOf(`end:${label}`);
+        return endIndex > index;
+      }),
+      "queued worktree ops must not overlap",
     );
   });
 }
@@ -1176,7 +1215,7 @@ async function runRecoveryOrphanScrubSelfcheck(): Promise<void> {
     session.phase = "recovery";
     saveSession(config, session);
 
-    const removed = scrubOrphanRankChildren(sourceCheckout, config, session, deps);
+    const removed = await scrubOrphanRankChildren(sourceCheckout, config, session, deps);
     assert(removed.includes("stale"), "recovery scrub should remove orphan children");
     assert(!existsSync(stale.path), "orphan worktree path should be removed on recovery scrub");
     assert(session.childWorktreePaths?.left === active.path, "active wave child must be kept");

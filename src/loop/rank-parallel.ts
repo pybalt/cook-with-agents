@@ -114,22 +114,25 @@ const worktreeQueues = new Map<string, Promise<unknown>>();
 function enqueueWorktreeOp<T>(sessionId: string, op: () => Promise<T>): Promise<T> {
   const previous = worktreeQueues.get(sessionId) ?? Promise.resolve();
   const next = previous.then(op, op);
-  worktreeQueues.set(
-    sessionId,
-    next.then(
-      () => undefined,
-      () => undefined,
-    ),
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
   );
+  worktreeQueues.set(sessionId, settled);
+  void settled.finally(() => {
+    if (worktreeQueues.get(sessionId) === settled) {
+      worktreeQueues.delete(sessionId);
+    }
+  });
   return next;
 }
 
-export function scrubOrphanRankChildren(
+export async function scrubOrphanRankChildren(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
   deps: RankParallelDeps = {},
-): string[] {
+): Promise<string[]> {
   const orphans = listOrphanChildStepIds(session);
   if (orphans.length === 0) {
     return [];
@@ -137,29 +140,31 @@ export function scrubOrphanRankChildren(
   return removeOrphanRankChildren(sourceCheckout, harnessConfig, session, orphans, deps);
 }
 
-export function removeOrphanRankChildren(
+export async function removeOrphanRankChildren(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
   stepIds: readonly string[],
   deps: RankParallelDeps = {},
-): string[] {
+): Promise<string[]> {
   if (stepIds.length === 0) {
     return [];
   }
-  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
-  const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
-  const rollback = rollbackRankChildren(ctx, stepIds);
-  for (const stepId of rollback.removedStepIds) {
-    clearChildWorktreePath(session, stepId);
-  }
-  saveSession(harnessConfig, session);
-  log(
-    harnessConfig,
-    session,
-    `removed orphan rank children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
-  );
-  return rollback.removedStepIds;
+  return enqueueWorktreeOp(session.sessionId, async () => {
+    const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+    const rollback = rollbackRankChildren(ctx, stepIds);
+    for (const stepId of rollback.removedStepIds) {
+      clearChildWorktreePath(session, stepId);
+    }
+    saveSession(harnessConfig, session);
+    log(
+      harnessConfig,
+      session,
+      `removed orphan rank children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
+    );
+    return rollback.removedStepIds;
+  });
 }
 
 export function openDishParentWorktree(
@@ -189,26 +194,28 @@ export type ChildMergeOutcome =
 
 export type WaveMergeOutcome = ChildMergeOutcome;
 
-function handleMergeRollbackRank(
+async function handleMergeRollbackRank(
   harnessConfig: GrillConfig,
   session: SessionState,
   ctx: WorktreeContext,
   stepIds: readonly string[],
   triggerStepId: string,
   scope: "child" | "parent",
-): ChildMergeOutcome {
-  const rollback = rollbackRankChildren(ctx, stepIds);
-  appendRecoveryNotes(
-    session,
-    `Merge audit ROLLBACK_RANK on ${scope} for step "${triggerStepId}"; removed children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
-  );
-  for (const stepId of rollback.removedStepIds) {
-    clearChildWorktreePath(session, stepId);
-  }
-  clearCurrentRankWave(session);
-  saveSession(harnessConfig, session);
-  log(harnessConfig, session, `merge audit rollback on step ${triggerStepId}`);
-  return { type: "audit-rollback", stepId: triggerStepId, scope };
+): Promise<ChildMergeOutcome> {
+  return enqueueWorktreeOp(session.sessionId, async () => {
+    const rollback = rollbackRankChildren(ctx, stepIds);
+    appendRecoveryNotes(
+      session,
+      `Merge audit ROLLBACK_RANK on ${scope} for step "${triggerStepId}"; removed children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
+    );
+    for (const stepId of rollback.removedStepIds) {
+      clearChildWorktreePath(session, stepId);
+    }
+    clearCurrentRankWave(session);
+    saveSession(harnessConfig, session);
+    log(harnessConfig, session, `merge audit rollback on step ${triggerStepId}`);
+    return { type: "audit-rollback", stepId: triggerStepId, scope };
+  });
 }
 
 async function runChildAuditAndMerge(
@@ -225,7 +232,7 @@ async function runChildAuditAndMerge(
   const childAudit = await mergeAudit.runChildMergeAudit(stepId);
   if (childAudit.verdict === "ROLLBACK_RANK") {
     const activeIds = listActiveRankStepIds(session);
-    return handleMergeRollbackRank(
+    return await handleMergeRollbackRank(
       harnessConfig,
       session,
       ctx,
@@ -275,20 +282,26 @@ async function runChildAuditAndMerge(
   return { type: "merged" };
 }
 
-function removeMergedChildren(
+async function removeMergedChildren(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
   session: SessionState,
   stepIds: readonly string[],
   deps: RankParallelDeps,
-): void {
-  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
-  const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
-  for (const stepId of stepIds) {
-    worktrees.removeChildWorktree(ctx, stepId);
-    recordMergedRankStep(session, stepId);
-    clearChildWorktreePath(session, stepId);
+): Promise<void> {
+  if (stepIds.length === 0) {
+    return;
   }
+  await enqueueWorktreeOp(session.sessionId, async () => {
+    const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+    for (const stepId of stepIds) {
+      worktrees.removeChildWorktree(ctx, stepId);
+      recordMergedRankStep(session, stepId);
+      clearChildWorktreePath(session, stepId);
+    }
+    saveSession(harnessConfig, session);
+  });
 }
 
 export async function runChildMergeForStep(
@@ -308,7 +321,7 @@ export async function runChildMergeForStep(
   if (outcome.type !== "merged") {
     return outcome;
   }
-  removeMergedChildren(sourceCheckout, harnessConfig, session, [stepId], deps);
+  await removeMergedChildren(sourceCheckout, harnessConfig, session, [stepId], deps);
   return { type: "merged" };
 }
 
@@ -330,8 +343,7 @@ export async function runSerializedChildMerges(
     if (outcome.type !== "merged") {
       return outcome;
     }
-    removeMergedChildren(sourceCheckout, harnessConfig, session, [stepId], deps);
-    saveSession(harnessConfig, session);
+    await removeMergedChildren(sourceCheckout, harnessConfig, session, [stepId], deps);
   }
   return { type: "merged" };
 }
@@ -360,7 +372,7 @@ export async function runWaveMergeChain(
   if (parentAudit.verdict === "ROLLBACK_RANK") {
     const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
     const activeIds = listActiveRankStepIds(session);
-    return handleMergeRollbackRank(
+    return await handleMergeRollbackRank(
       harnessConfig,
       session,
       ctx,
@@ -372,13 +384,12 @@ export async function runWaveMergeChain(
   if (!mergeAuditPassed(parentAudit)) {
     appendRecoveryNotes(
       session,
-      `Merge audit FIX on parent for wave [${stepIds.join(", ")}]; children retained for repair`,
+      `Merge audit FIX on parent for wave [${stepIds.join(", ")}]; parent progress kept, children merged and removed`,
     );
     saveSession(harnessConfig, session);
     return { type: "audit-fix", stepId: waveRepresentative, scope: "parent" };
   }
 
-  removeMergedChildren(sourceCheckout, harnessConfig, session, stepIds, deps);
   return { type: "merged" };
 }
 
@@ -758,7 +769,7 @@ export async function runParallelImplementRank(
   promptForStep: (stepId: string) => string,
   deps: RankParallelDeps = {},
 ): Promise<ParallelCookOutcome> {
-  scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, deps);
+  await scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, deps);
 
   const planMarkdown = readPlanMarkdown(harnessConfig, session);
   const wave = selectParallelReadyWave(planMarkdown, harnessConfig.maxParallelSteps);

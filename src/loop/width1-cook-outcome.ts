@@ -69,7 +69,7 @@ export function handleWidth1CookOutcome(
       log(
         config,
         session,
-        `merge audit FIX on parent for step ${outcome.stepId} — child retained`,
+        `merge audit FIX on parent for step ${outcome.stepId} — parent progress kept, children merged and removed`,
       );
       return "stop";
     case "audit-rollback":

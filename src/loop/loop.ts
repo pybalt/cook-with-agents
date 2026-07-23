@@ -531,7 +531,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           saveSession(config, session);
           log(config, session, "force restart of failed slice");
         } else if (session.phase === "recovery") {
-          scrubOrphanRankChildren(sourceCheckout, config, session, rankDeps);
+          await scrubOrphanRankChildren(sourceCheckout, config, session, rankDeps);
           session.phase = "plan";
           session.fixAttempts = 0;
           saveSession(config, session);
@@ -656,7 +656,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         await Promise.all(cancellable.map((port) => port.cancelActiveRun()));
         const orphans = listOrphanChildStepIds(session);
         if (orphans.length > 0) {
-          removeOrphanRankChildren(sourceCheckout, config, session, orphans, rankDepsWithShutdown);
+          await removeOrphanRankChildren(sourceCheckout, config, session, orphans, rankDepsWithShutdown);
         }
         saveSession(config, session);
       },
@@ -668,7 +668,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         if (earlyExit !== null) return earlyExit;
 
         if (session.phase === "recovery") {
-          scrubOrphanRankChildren(sourceCheckout, config, session, rankDepsWithShutdown);
+          await scrubOrphanRankChildren(sourceCheckout, config, session, rankDepsWithShutdown);
           session.phase = "plan";
           session.fixAttempts = 0;
           loopEntry = "new-slice";
