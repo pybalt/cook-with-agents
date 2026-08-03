@@ -1,6 +1,6 @@
-import type { Phase, SessionState, Verdict } from "../types/types.js";
+import type { Phase, RecoveryIntent, RecoveryState, SessionState, Verdict } from "../types/types.js";
 
-export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child" | "continue-rank";
+export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child" | "fix-on-parent" | "continue-rank";
 
 export type ResumeAction =
   | { type: "exit"; exitCode: 0; message: string }
@@ -12,9 +12,11 @@ export interface ResumeInput {
   lastVerdict?: Verdict;
   force: boolean;
   failureMessage: string;
+  recovery?: RecoveryState;
   currentRankId?: string;
   currentRankStepIds?: string[];
   childWorktreePaths?: Record<string, string>;
+  parentWorktreePath?: string;
 }
 
 function hasActiveRankChildren(input: ResumeInput): boolean {
@@ -27,6 +29,40 @@ function hasActiveRankChildren(input: ResumeInput): boolean {
   return Object.keys(input.childWorktreePaths ?? {}).length > 0;
 }
 
+export function loopEntryFromRecoveryIntent(intent: RecoveryIntent): LoopEntry {
+  switch (intent) {
+    case "continue-rank":
+    case "retry-child-audit":
+    case "retry-parent-audit":
+      return "continue-rank";
+    case "fix-on-parent":
+      return "fix-on-parent";
+    case "retry-plating":
+      return "test-cycle";
+    case "replan":
+      return "new-slice";
+  }
+}
+
+function resolveRecoveryIntentLegacy(input: ResumeInput): RecoveryIntent {
+  if (hasActiveRankChildren(input)) {
+    return "continue-rank";
+  }
+  if (
+    input.lastVerdict === "FAIL" &&
+    !hasActiveRankChildren(input) &&
+    input.parentWorktreePath
+  ) {
+    return "fix-on-parent";
+  }
+  return "replan";
+}
+
+function resolveRecoveryLoopEntry(input: ResumeInput): LoopEntry {
+  const intent = input.recovery?.intent ?? resolveRecoveryIntentLegacy(input);
+  return loopEntryFromRecoveryIntent(intent);
+}
+
 export function resolveResumeAction(input: ResumeInput): ResumeAction {
   const {
     phase,
@@ -35,6 +71,7 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
     currentRankId,
     currentRankStepIds,
     childWorktreePaths,
+    parentWorktreePath,
   } = input;
 
   if (phase === "done") {
@@ -52,13 +89,20 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
     return { type: "run", entry: "new-slice" };
   }
 
-  if (phase === "recovery") {
+  if (force) {
     return { type: "run", entry: "new-slice" };
+  }
+
+  if (phase === "recovery") {
+    return { type: "run", entry: resolveRecoveryLoopEntry(input) };
   }
 
   if (phase === "fix") {
     if (currentRankId && childWorktreePaths?.[currentRankId]) {
       return { type: "run", entry: "fix-on-child" };
+    }
+    if (parentWorktreePath || (currentRankStepIds && currentRankStepIds.length > 0)) {
+      return { type: "run", entry: "fix-on-parent" };
     }
     return { type: "run", entry: "test-cycle" };
   }

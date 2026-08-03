@@ -8,7 +8,7 @@ import {
 } from "./course.js";
 import { COMMAND_TIMEOUT_MS, spawnCommandSync } from "./spawn-command.js";
 
-export type CommandRunner = (command: string, ctx: CourseContext) => TestResult;
+export type CommandRunner = (command: string, ctx: CourseContext) => TestResult | Promise<TestResult>;
 
 export function runArgvCommand(cwd: string, testCommand: string): TestResult {
   const argv = parseTestCommandArgv(testCommand);
@@ -73,7 +73,7 @@ export class CommandCourse implements Course {
 
   async execute(ctx: CourseContext): Promise<CourseResult> {
     const result = this.runCommand
-      ? this.runCommand(this.command, ctx)
+      ? await this.runCommand(this.command, ctx)
       : runArgvCommand(ctx.cwd, this.command);
     return testResultToCourseResult(result);
   }

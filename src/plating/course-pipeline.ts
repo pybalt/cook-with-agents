@@ -10,6 +10,19 @@ export interface PipelineCourseResult {
   result: TestResult;
 }
 
+export interface CompletedCourseSnapshot {
+  index: number;
+  courseId: string;
+  exitCode: number;
+  output: string;
+}
+
+export interface CoursePipelineOptions {
+  startIndex?: number;
+  completedSnapshot?: readonly CompletedCourseSnapshot[];
+  onCourseCompleted?: (entry: CompletedCourseSnapshot) => void | Promise<void>;
+}
+
 export function formatCourseHeader(
   index: number,
   total: number,
@@ -159,26 +172,52 @@ export function truncatePipelineCombined(
 export function runCoursePipeline(
   courses: readonly Course[],
   ctx: CourseContext,
+  options: CoursePipelineOptions = {},
 ): Promise<TestResult> {
-  return runCoursePipelineAsync(courses, ctx);
+  return runCoursePipelineAsync(courses, ctx, options);
+}
+
+function snapshotToPipelineResult(snapshot: CompletedCourseSnapshot): PipelineCourseResult {
+  return {
+    command: snapshot.courseId,
+    result: {
+      exitCode: snapshot.exitCode,
+      stdout: snapshot.exitCode === 0 ? snapshot.output : "",
+      stderr: snapshot.exitCode !== 0 ? snapshot.output : "",
+      combined: snapshot.output,
+    },
+  };
 }
 
 async function runCoursePipelineAsync(
   courses: readonly Course[],
   ctx: CourseContext,
+  options: CoursePipelineOptions = {},
 ): Promise<TestResult> {
   if (courses.length === 0) {
     return { exitCode: 0, stdout: "", stderr: "", combined: "" };
   }
 
-  const pipelineCourses: PipelineCourseResult[] = [];
+  const startIndex = options.startIndex ?? 0;
+  const completedSnapshot = options.completedSnapshot ?? [];
+  const pipelineCourses: PipelineCourseResult[] = completedSnapshot
+    .filter((entry) => entry.index < startIndex)
+    .sort((left, right) => left.index - right.index)
+    .map(snapshotToPipelineResult);
+
   let exitCode = 0;
   let stoppedEarly = false;
 
-  for (let i = 0; i < courses.length; i++) {
+  for (let i = startIndex; i < courses.length; i++) {
     const course = courses[i]!;
     const courseResult = await course.execute(ctx);
     const testResult = courseResultToTestResult(courseResult);
+    await options.onCourseCompleted?.({
+      index: i,
+      courseId: course.label,
+      exitCode: testResult.exitCode,
+      output: testResult.combined,
+    });
     pipelineCourses.push({ command: course.label, result: testResult });
     if (courseResultFailed(courseResult)) {
       exitCode = effectiveCourseExitCode(courseResult);

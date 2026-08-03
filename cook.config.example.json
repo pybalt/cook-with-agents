@@ -4,7 +4,7 @@
     "testCommands": "Ordered plating pipeline. When non-empty, overrides testCommand. Same argv rules as --test. On Windows, npm/.cmd shims may use cmd /c recovery (still not a shell language).",
     "platingCourses": "Ordered plating pipeline on the parent worktree after rank merge. Each entry is { kind: \"command\", command: \"<argv string>\" } or { kind: \"taster\", brief: \"<verify-only brief>\", label: \"<optional log label>\" }. When platingCourses is absent, testCommand / testCommands map to command courses. CLI --test overrides command entries only and keeps config taster entries.",
     "provider": "Agent backend (default: cursor). Only \"cursor\" is available today.",
-    "configKeys": "chef, cook, taster (optional; defaults to cook), provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, platingCourses, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
+    "configKeys": "chef, cook, taster (optional; defaults to cook), provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands, platingCourses, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3), maxSupervisorRestartsWithoutProgress (default 5), supervisorBackoffMaxMs (optional cap on wait transport backoff), persistExecutorSession, sessionTtlDays, maxSessions. Do not store API keys here; use CURSOR_API_KEY."
   },
   "provider": "cursor",
   "chef": {
@@ -29,6 +29,8 @@
   "maxFixAttemptsPerSlice": 5,
   "maxParallelSteps": 4,
   "maxTransportRetries": 3,
+  "maxSupervisorRestartsWithoutProgress": 5,
+  "supervisorBackoffMaxMs": 1000,
   "persistExecutorSession": true,
   "sessionTtlDays": 15,
   "maxSessions": 20

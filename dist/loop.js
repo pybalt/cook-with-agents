@@ -1,0 +1,361 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { CookSession, runChef } from "./agents/agents.js";
+import { chefPlanPrompt, chefReviewPrompt, cookFixPrompt, cookImplementPrompt, buildPlatingPipelineVars, buildPlatingReviewVars, fill, } from "./prompts/prompts.js";
+import { harnessRelativePath, initSession, loadSession, log, parseVerdict, pruneSessions, readReviewBody, saveSession, completeCurrentPlanSlice, writeReview, setCurrentSessionId, } from "./kitchen/state.js";
+import { redactSecrets } from "./kitchen/secrets.js";
+import { acquireHarnessLock } from "./kitchen/lock.js";
+import { parseRunTestsChildOutput } from "./plating/run-tests-parse.js";
+import { formatPlatingFailureLog, formatPlatingStartLog, parseFailedCourseFromCombined, runTestPipeline, } from "./plating/run-tests-pipeline.js";
+import { formatResumeFailureMessage, resolveResumeAction, } from "./resume-action.js";
+import { installSignalHandlers } from "./signal-shutdown.js";
+import { accumulateSessionUsage } from "./types/usage.js";
+const SIGNAL_EXIT_CODE = 130;
+const runTestsChildJs = fileURLToPath(new URL("./plating/run-tests-child.js", import.meta.url));
+const runTestsChildTs = fileURLToPath(new URL("./plating/run-tests-child.ts", import.meta.url));
+function spawnRunTestsChild(payload, cwd) {
+    const useBuilt = existsSync(runTestsChildJs);
+    return spawnSync(process.execPath, useBuilt ? [runTestsChildJs, payload] : ["--import", "tsx", runTestsChildTs, payload], {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 10 * 1024 * 1024,
+    });
+}
+function runTestCommandOnce(config, testCommand) {
+    const payload = JSON.stringify({
+        cwd: config.cwd,
+        testCommand,
+    });
+    const result = spawnRunTestsChild(payload, config.cwd);
+    if (result.error) {
+        const message = result.error.message;
+        return {
+            exitCode: 1,
+            stdout: result.stdout ?? "",
+            stderr: result.stderr ?? message,
+            combined: [result.stdout, result.stderr, message].filter(Boolean).join("\n"),
+        };
+    }
+    const stdout = result.stdout ?? "";
+    const stderr = result.stderr ?? "";
+    return parseRunTestsChildOutput(stdout, stderr);
+}
+export function runTests(config) {
+    return runTestPipeline(config, (testCommand) => runTestCommandOnce(config, testCommand));
+}
+export function createDefaultLoopPorts() {
+    return {
+        runChef,
+        createCook: (params) => new CookSession(params.config, params.existingAgentId, params.onAgentIdChange, params.hooks),
+        runTests,
+        acquireHarnessLock,
+        installSignalHandlers,
+    };
+}
+const BLOCKED_OUTPUT = /^\s*BLOCKED:/m;
+function redactTestOutput(config, output) {
+    return redactSecrets(output.slice(0, 50000), config.apiKey);
+}
+function extractBlockedLine(output) {
+    const match = output.match(/^\s*(BLOCKED:.*)$/m);
+    return match?.[1]?.trim() ?? "BLOCKED: (no reason given)";
+}
+function writeCookBlockedReview(config, session, output, phase) {
+    const blockedLine = extractBlockedLine(output);
+    writeReview(config, session, `## Cook BLOCKED (${phase})\n\n${blockedLine}\n`);
+}
+function writeFixAttemptsExhaustedReview(config, session) {
+    const prior = readReviewBody(config, session);
+    const note = [
+        "## Fix attempts exhausted",
+        "",
+        `Reached max fix attempts (${config.maxFixAttemptsPerSlice}) for slice ${session.sliceIndex} without a passing review.`,
+    ].join("\n");
+    const body = prior ? `${prior}\n\n${note}` : note;
+    writeReview(config, session, body);
+}
+function promptVars(config, session) {
+    const id = session.sessionId;
+    return {
+        specPath: harnessRelativePath(config, id, "SPEC.md"),
+        planPath: harnessRelativePath(config, id, "PLAN.md"),
+        reviewPath: harnessRelativePath(config, id, "REVIEW.md"),
+        ...buildPlatingPipelineVars(config),
+    };
+}
+async function phaseImplement(config, session, cook) {
+    session.phase = "implement";
+    saveSession(config, session);
+    log(config, session, "cook is cooking");
+    const prompt = fill(cookImplementPrompt, promptVars(config, session));
+    const output = await cook.send(prompt);
+    if (BLOCKED_OUTPUT.test(output)) {
+        writeCookBlockedReview(config, session, output, "implement");
+        session.phase = "failed";
+        saveSession(config, session);
+        log(config, session, "grease fire on the line — cook yelled BLOCKED");
+        return true;
+    }
+    if (cook.agentId) {
+        session.executorAgentId = cook.agentId;
+        saveSession(config, session);
+    }
+    return false;
+}
+async function phasePlan(config, session, ports, hooks) {
+    session.phase = "plan";
+    session.iteration += 1;
+    saveSession(config, session);
+    const prompt = fill(chefPlanPrompt, promptVars(config, session));
+    await ports.runChef(config, prompt, hooks);
+    log(config, session, "chef is writing the recipe");
+}
+async function phaseReview(config, session, testResult, ports, hooks) {
+    session.phase = "review";
+    session.lastTestExitCode = testResult.exitCode;
+    saveSession(config, session);
+    log(config, session, "chef is tasting the plate");
+    const prompt = fill(chefReviewPrompt, {
+        ...promptVars(config, session),
+        ...buildPlatingReviewVars(config, testResult),
+        testOutput: redactTestOutput(config, testResult.combined),
+    });
+    const output = await ports.runChef(config, prompt, hooks);
+    writeReview(config, session, output);
+    return output;
+}
+async function phaseFix(config, session, cook, testResult) {
+    session.phase = "fix";
+    session.fixAttempts += 1;
+    saveSession(config, session);
+    log(config, session, "sent back to the line — cook is fixing the plate");
+    const prompt = fill(cookFixPrompt, {
+        ...promptVars(config, session),
+        ...buildPlatingReviewVars(config, testResult),
+        testOutput: redactTestOutput(config, testResult.combined),
+    });
+    const output = await cook.send(prompt);
+    if (BLOCKED_OUTPUT.test(output)) {
+        writeCookBlockedReview(config, session, output, "fix");
+        session.phase = "failed";
+        saveSession(config, session);
+        log(config, session, "grease fire on the line — cook yelled BLOCKED");
+        return true;
+    }
+    if (cook.agentId) {
+        session.executorAgentId = cook.agentId;
+        saveSession(config, session);
+    }
+    return false;
+}
+async function runTestCycle(config, session, cook, ports, isShutdownRequested, hooks) {
+    let accepted = false;
+    while (!accepted) {
+        if (isShutdownRequested())
+            return "stopped";
+        session.phase = "test";
+        saveSession(config, session);
+        log(config, session, formatPlatingStartLog(config.testCommands));
+        const testResult = ports.runTests(config);
+        if (testResult.exitCode !== 0) {
+            const failed = parseFailedCourseFromCombined(testResult.combined);
+            if (failed) {
+                log(config, session, formatPlatingFailureLog(failed.index, failed.total, failed.command));
+            }
+        }
+        if (isShutdownRequested())
+            return "stopped";
+        const reviewOutput = await phaseReview(config, session, testResult, ports, hooks);
+        if (isShutdownRequested())
+            return "stopped";
+        const verdict = parseVerdict(reviewOutput) ?? "FAIL";
+        session.lastVerdict = verdict;
+        saveSession(config, session);
+        if (verdict === "DONE") {
+            completeCurrentPlanSlice(config, session, { finalize: true });
+            session.phase = "done";
+            saveSession(config, session);
+            log(config, session, "service complete — kitchen closed");
+            return "stopped";
+        }
+        if (verdict === "PASS" && testResult.exitCode === 0) {
+            completeCurrentPlanSlice(config, session);
+            accepted = true;
+            session.sliceIndex += 1;
+            session.fixAttempts = 0;
+            log(config, session, "chef says: send it — next course");
+            break;
+        }
+        if (session.fixAttempts >= config.maxFixAttemptsPerSlice) {
+            writeFixAttemptsExhaustedReview(config, session);
+            session.phase = "failed";
+            saveSession(config, session);
+            log(config, session, "86'd this dish — kitchen stopped");
+            return "stopped";
+        }
+        try {
+            if (await phaseFix(config, session, cook, testResult))
+                return "stopped";
+        }
+        catch (err) {
+            if (isShutdownRequested())
+                return "stopped";
+            throw err;
+        }
+        if (isShutdownRequested())
+            return "stopped";
+    }
+    if (!accepted) {
+        session.phase = "failed";
+        saveSession(config, session);
+        log(config, session, "86'd this dish — kitchen stopped");
+    }
+    return accepted ? "slice-passed" : "stopped";
+}
+function shutdownExitIfRequested(shutdownRequested) {
+    return shutdownRequested ? SIGNAL_EXIT_CODE : null;
+}
+export async function runGrillLoop(options) {
+    const config = options;
+    const ports = options.ports ?? createDefaultLoopPorts();
+    const harnessLock = ports.acquireHarnessLock(config);
+    try {
+        if (options.resume && options.resumeSessionId) {
+            setCurrentSessionId(config, options.resumeSessionId);
+        }
+        let session = options.resume ? loadSession(config) : null;
+        let loopEntry = "new-slice";
+        if (session) {
+            const deleted = pruneSessions(config, session.sessionId);
+            if (deleted.length > 0) {
+                log(config, session, `clearing stale tickets from the rail (${deleted.length} dishes)`);
+            }
+            log(config, session, `reheating dish ${session.sessionId} (phase=${session.phase})`);
+            if (options.resume) {
+                const resumeAction = resolveResumeAction({
+                    phase: session.phase,
+                    lastVerdict: session.lastVerdict,
+                    force: options.force,
+                    failureMessage: formatResumeFailureMessage(readReviewBody(config, session), session, config.maxFixAttemptsPerSlice),
+                });
+                if (resumeAction.type === "exit") {
+                    console.log(resumeAction.message);
+                    return resumeAction.exitCode;
+                }
+                loopEntry = resumeAction.entry;
+                if (session.phase === "failed" && options.force) {
+                    session.phase = "plan";
+                    session.fixAttempts = 0;
+                    saveSession(config, session);
+                    log(config, session, "force restart of failed slice");
+                }
+                else if (loopEntry === "test-cycle") {
+                    log(config, session, `continuing from ${session.phase} without re-implementing`);
+                }
+            }
+        }
+        else {
+            if (options.resume) {
+                throw new Error(`No session to resume (missing ${config.kitchenDir}/CURRENT or session.json)`);
+            }
+            if (!options.spec.trim()) {
+                throw new Error("Provide a spec string or use --resume");
+            }
+            const deleted = pruneSessions(config);
+            session = initSession(config, options.spec);
+            if (deleted.length > 0) {
+                log(config, session, `clearing stale tickets from the rail (${deleted.length} dishes)`);
+            }
+            log(config, session, `opening the kitchen — dish ${session.sessionId}`);
+        }
+        if (options.dryRun) {
+            log(config, session, "chef is drafting the menu only — burners off");
+            await phasePlan(config, session, ports, { logUsage: false });
+            const planPath = harnessRelativePath(config, session.sessionId, "PLAN.md");
+            console.log(planPath);
+            return 0;
+        }
+        const agentHooks = {
+            onUsage: (role, usage) => {
+                if (!usage)
+                    return;
+                session.usage = accumulateSessionUsage(session.usage, role, usage);
+                saveSession(config, session);
+            },
+        };
+        const cook = ports.createCook({
+            config,
+            existingAgentId: session.executorAgentId,
+            onAgentIdChange: (agentId) => {
+                session.executorAgentId = agentId;
+                saveSession(config, session);
+            },
+            hooks: agentHooks,
+        });
+        let shutdownRequested = false;
+        const removeSignalHandlers = ports.installSignalHandlers({
+            onForceExit: () => {
+                harnessLock.release();
+                process.exit(SIGNAL_EXIT_CODE);
+            },
+            onGracefulShutdown: async () => {
+                if (shutdownRequested)
+                    return;
+                shutdownRequested = true;
+                log(config, session, "shutdown requested — cancelling active cook run");
+                await cook.cancelActiveRun();
+                saveSession(config, session);
+            },
+        });
+        try {
+            while (session.iteration < config.maxIterations && session.phase !== "done" && session.phase !== "failed") {
+                const earlyExit = shutdownExitIfRequested(shutdownRequested);
+                if (earlyExit !== null)
+                    return earlyExit;
+                if (loopEntry === "new-slice") {
+                    await phasePlan(config, session, ports, agentHooks);
+                    const afterPlan = shutdownExitIfRequested(shutdownRequested);
+                    if (afterPlan !== null)
+                        return afterPlan;
+                    try {
+                        if (await phaseImplement(config, session, cook)) {
+                            return shutdownExitIfRequested(shutdownRequested) ?? 0;
+                        }
+                    }
+                    catch (err) {
+                        if (shutdownRequested)
+                            return SIGNAL_EXIT_CODE;
+                        throw err;
+                    }
+                }
+                const afterImplement = shutdownExitIfRequested(shutdownRequested);
+                if (afterImplement !== null)
+                    return afterImplement;
+                const outcome = await runTestCycle(config, session, cook, ports, () => shutdownRequested, agentHooks);
+                const afterTest = shutdownExitIfRequested(shutdownRequested);
+                if (afterTest !== null)
+                    return afterTest;
+                if (outcome === "stopped") {
+                    return 0;
+                }
+                loopEntry = "new-slice";
+            }
+            if (session.iteration >= config.maxIterations && session.phase !== "done") {
+                session.phase = "failed";
+                saveSession(config, session);
+                log(config, session, "86'd this dish — kitchen stopped");
+            }
+        }
+        finally {
+            removeSignalHandlers();
+            await cook.close();
+        }
+    }
+    finally {
+        harnessLock.release();
+    }
+    return 0;
+}
+//# sourceMappingURL=loop.js.map

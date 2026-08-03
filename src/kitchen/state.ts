@@ -10,7 +10,8 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parsePlanDag } from "../dag/index.js";
-import type { GrillConfig, SessionState, Verdict } from "../types/types.js";
+import type { GrillConfig, RecoveryState, SessionState, Verdict } from "../types/types.js";
+import { isValidPlatingCheckpoint } from "../plating/plating-checkpoint.js";
 import { redactSecrets, serializeSessionState } from "./secrets.js";
 
 const CURRENT_POINTER = "CURRENT";
@@ -265,7 +266,21 @@ export function loadSessionById(config: GrillConfig, sessionId: string): Session
   assertSafeSessionId(sessionId);
   const sessionPath = pathFor(config, sessionId, "session.json");
   if (!existsSync(sessionPath)) return null;
-  const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
+  const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState & {
+    executorAgentId?: string;
+  };
+  if (state.executorAgentId !== undefined) {
+    delete state.executorAgentId;
+  }
+  if (state.platingCheckpoint !== undefined && !isValidPlatingCheckpoint(state.platingCheckpoint)) {
+    delete state.platingCheckpoint;
+  }
+  if (
+    state.currentStepScopeHash !== undefined &&
+    (typeof state.currentStepScopeHash !== "string" || !state.currentStepScopeHash)
+  ) {
+    delete state.currentStepScopeHash;
+  }
   if (!state.sessionId) {
     state.sessionId = sessionId;
   } else {
@@ -489,6 +504,43 @@ export function clearCookedRankSteps(
   session.cookedRankStepIds = next.length > 0 ? next : undefined;
 }
 
+export function recordReconciledRankStep(session: SessionState, stepId: string): void {
+  const existing = session.reconciledRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.reconciledRankStepIds = [...existing, stepId];
+}
+
+export function clearReconciledRankStep(session: SessionState, stepId: string): void {
+  if (!session.reconciledRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.reconciledRankStepIds.filter((id) => id !== stepId);
+  session.reconciledRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearReconciledRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.reconciledRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.reconciledRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.reconciledRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function promoteReconciledToCooked(session: SessionState, stepId: string): void {
+  if (!session.reconciledRankStepIds?.includes(stepId)) {
+    return;
+  }
+  clearReconciledRankStep(session, stepId);
+  recordCookedRankStep(session, stepId);
+}
+
 export function recordMergedRankStep(session: SessionState, stepId: string): void {
   const existing = session.mergedRankStepIds ?? [];
   if (existing.includes(stepId)) {
@@ -518,6 +570,26 @@ export function clearMergedRankSteps(
   session.mergedRankStepIds = next.length > 0 ? next : undefined;
 }
 
+export function recordParentExecutorAgentId(session: SessionState, agentId: string): void {
+  session.parentExecutorAgentId = agentId;
+}
+
+export function resolveParentExecutorAgentId(
+  session: SessionState,
+  persistExecutorSession: boolean,
+): string | undefined {
+  if (!persistExecutorSession) {
+    return undefined;
+  }
+  return session.parentExecutorAgentId;
+}
+
+export function forgetParentExecutorAgentId(session: SessionState): void {
+  if (session.parentExecutorAgentId !== undefined) {
+    delete session.parentExecutorAgentId;
+  }
+}
+
 export function recordExecutorAgentId(
   session: SessionState,
   stepId: string,
@@ -535,13 +607,16 @@ export function resolveExecutorAgentId(
   if (!persistExecutorSession) {
     return undefined;
   }
-  if (session.executorAgentIds?.[stepId]) {
-    return session.executorAgentIds[stepId];
+  return session.executorAgentIds?.[stepId];
+}
+
+export function forgetExecutorAgentId(session: SessionState, stepId: string): void {
+  if (!session.executorAgentIds?.[stepId]) {
+    return;
   }
-  if (session.currentRankId === stepId && session.executorAgentId) {
-    return session.executorAgentId;
-  }
-  return undefined;
+  const next = { ...session.executorAgentIds };
+  delete next[stepId];
+  session.executorAgentIds = Object.keys(next).length > 0 ? next : undefined;
 }
 
 export function setCurrentRankStep(session: SessionState, stepId: string | undefined): void {
@@ -564,14 +639,36 @@ export function clearCurrentRankWave(session: SessionState): void {
     session.currentRankStepIds ??
     (session.currentRankId ? [session.currentRankId] : []);
   clearCookedRankSteps(session, waveIds);
+  clearReconciledRankSteps(session, waveIds);
   clearMergedRankSteps(session, waveIds);
   session.currentRankStepIds = undefined;
   session.currentRankId = undefined;
 }
 
+export function clearRankTracking(session: SessionState): void {
+  session.currentRankStepIds = undefined;
+  session.currentRankId = undefined;
+  session.cookedRankStepIds = undefined;
+  session.reconciledRankStepIds = undefined;
+  session.mergedRankStepIds = undefined;
+  session.childWorktreePaths = undefined;
+}
+
 export function appendRecoveryNotes(session: SessionState, note: string): void {
   session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
 }
+
+export function setSessionRecovery(session: SessionState, recovery: RecoveryState): void {
+  session.recovery = recovery;
+}
+
+export function clearSessionRecovery(session: SessionState): void {
+  if (session.recovery !== undefined) {
+    delete session.recovery;
+  }
+}
+
+export { clearPlatingCheckpoint, invalidatePlatingCheckpoint } from "../plating/plating-checkpoint.js";
 
 export function appendMergeAuditNotes(
   session: SessionState,
@@ -582,6 +679,33 @@ export function appendMergeAuditNotes(
   session.mergeAuditNotes = session.mergeAuditNotes
     ? `${session.mergeAuditNotes}\n\n${entry}`
     : entry;
+}
+
+export function resetMergeAuditNotes(session: SessionState): void {
+  session.mergeAuditNotes = undefined;
+}
+
+function splitMergeAuditEntries(notes: string): { label: string; text: string }[] {
+  const headings = [...notes.matchAll(/^\[([^\]\n]+)\]$/gm)];
+  return headings.map((heading, position) => {
+    const start = heading.index!;
+    const end = headings[position + 1]?.index ?? notes.length;
+    return { label: heading[1]!, text: notes.slice(start, end).trim() };
+  });
+}
+
+export function selectMergeAuditNotesForStep(
+  session: SessionState,
+  stepId: string | undefined,
+): string | undefined {
+  const notes = session.mergeAuditNotes?.trim();
+  if (!notes || !stepId) {
+    return notes || undefined;
+  }
+  const scoped = splitMergeAuditEntries(notes)
+    .filter((entry) => entry.label.slice(entry.label.indexOf(":") + 1) === stepId)
+    .map((entry) => entry.text);
+  return scoped.length > 0 ? scoped.join("\n\n") : undefined;
 }
 
 export function formatLogLine(message: string, iso: string = new Date().toISOString()): string {

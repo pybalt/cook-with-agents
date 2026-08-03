@@ -1,7 +1,4 @@
+node_modules/
 .kitchen/
 cook.config.json
 .env
-.grill/
-node_modules/
-dist/
-grill.config.json

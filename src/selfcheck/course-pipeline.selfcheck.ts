@@ -7,6 +7,12 @@ import {
   runCoursePipeline,
 } from "../plating/course-pipeline.js";
 import {
+  computePlatingFingerprint,
+  createPlatingCheckpoint,
+  recordPlatingCourseCompleted,
+  validatePlatingCheckpointForResume,
+} from "../plating/plating-checkpoint.js";
+import {
   type Course,
   type CourseContext,
   type CourseResult,
@@ -65,6 +71,7 @@ function assertPlatingImportBoundary(): void {
     "command-course.ts",
     "course-registry.ts",
     "course-pipeline.ts",
+    "plating-checkpoint.ts",
     "taster-course.ts",
     "taster-verdict.ts",
   ];
@@ -260,6 +267,84 @@ async function runCoursePipelineSelfcheck(): Promise<void> {
   assert(
     passFalseExitZero.combined.includes("(stopped — remaining commands not run)"),
     "pass false with exit 0 should include stopped line",
+  );
+
+  const resumeExecutions: string[] = [];
+  const resumeCourses: Course[] = [
+    {
+      kind: "tracked",
+      label: "npm run typecheck",
+      execute() {
+        resumeExecutions.push("npm run typecheck");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "typecheck ok",
+          stdout: "typecheck ok",
+          stderr: "",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "npm test",
+      execute() {
+        resumeExecutions.push("npm test");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "tests ok",
+          stdout: "tests ok",
+          stderr: "",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "npm run lint",
+      execute() {
+        resumeExecutions.push("npm run lint");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "lint ok",
+          stdout: "lint ok",
+          stderr: "",
+        });
+      },
+    },
+  ];
+
+  const fingerprint = computePlatingFingerprint({
+    courseIds: ["npm run typecheck", "npm test", "npm run lint"],
+    parentHeadSha: "deadbeef",
+    sliceIndex: 0,
+  });
+  let checkpoint = createPlatingCheckpoint(fingerprint);
+  checkpoint = recordPlatingCourseCompleted(checkpoint, 0, "npm run typecheck", 0, "typecheck ok");
+  checkpoint = recordPlatingCourseCompleted(checkpoint, 1, "npm test", 0, "tests ok");
+  const startIndex = validatePlatingCheckpointForResume(checkpoint, fingerprint);
+  assert(startIndex === 2, "valid checkpoint should resume from nextIndex");
+
+  const resumed = await runCoursePipeline(resumeCourses, { cwd: process.cwd() }, {
+    startIndex,
+    completedSnapshot: checkpoint.completed,
+  });
+  assert(resumed.exitCode === 0, "resumed pipeline should pass");
+  assert(resumeExecutions.length === 1, "resumed pipeline should only run remaining course");
+  assert(resumeExecutions[0] === "npm run lint", "resumed pipeline should run course 3 only");
+  assert(resumed.combined.includes("typecheck ok"), "resumed combined should include prior completions");
+  assert(resumed.combined.includes("tests ok"), "resumed combined should include prior completions");
+  assert(resumed.combined.includes("lint ok"), "resumed combined should include new completion");
+
+  const driftFingerprint = computePlatingFingerprint({
+    courseIds: ["npm run typecheck", "npm test", "npm run lint"],
+    parentHeadSha: "newhead",
+    sliceIndex: 0,
+  });
+  assert(
+    validatePlatingCheckpointForResume(checkpoint, driftFingerprint) === 0,
+    "fingerprint drift should invalidate resume start index",
   );
 }
 

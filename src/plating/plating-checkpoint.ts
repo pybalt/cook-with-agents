@@ -1,0 +1,123 @@
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import type { PlatingCheckpoint, PlatingCourseSpec, SessionState } from "../types/types.js";
+import { labelForPlatingSpec } from "./plating-labels.js";
+
+export interface PlatingFingerprintInput {
+  courseIds: readonly string[];
+  parentHeadSha: string;
+  sliceIndex: number;
+  currentRankId?: string;
+  currentRankStepIds?: readonly string[];
+}
+
+export function courseIdsFromPlatingSpecs(specs: readonly PlatingCourseSpec[]): string[] {
+  return specs.map(labelForPlatingSpec);
+}
+
+export function readParentHeadSha(parentPath: string): string {
+  const result = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: parentPath,
+    encoding: "utf8",
+  });
+  if (result.status !== 0) {
+    return "";
+  }
+  return result.stdout.trim();
+}
+
+export function computePlatingFingerprint(input: PlatingFingerprintInput): string {
+  const rankKey = [
+    input.currentRankId ?? "",
+    ...(input.currentRankStepIds ?? []),
+  ].join("\0");
+  const payload = [
+    input.courseIds.join("\0"),
+    input.parentHeadSha,
+    String(input.sliceIndex),
+    rankKey,
+  ].join("\n");
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+export function isValidPlatingCheckpoint(value: unknown): value is PlatingCheckpoint {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const checkpoint = value as PlatingCheckpoint;
+  if (typeof checkpoint.fingerprint !== "string" || !checkpoint.fingerprint) {
+    return false;
+  }
+  if (!Array.isArray(checkpoint.completed)) {
+    return false;
+  }
+  if (typeof checkpoint.nextIndex !== "number" || checkpoint.nextIndex < 0) {
+    return false;
+  }
+  for (const entry of checkpoint.completed) {
+    if (!entry || typeof entry !== "object") {
+      return false;
+    }
+    if (typeof entry.index !== "number" || entry.index < 0) {
+      return false;
+    }
+    if (typeof entry.courseId !== "string") {
+      return false;
+    }
+    if (typeof entry.exitCode !== "number") {
+      return false;
+    }
+    if (typeof entry.output !== "string") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function createPlatingCheckpoint(fingerprint: string): PlatingCheckpoint {
+  return {
+    fingerprint,
+    completed: [],
+    nextIndex: 0,
+  };
+}
+
+export function validatePlatingCheckpointForResume(
+  checkpoint: PlatingCheckpoint | undefined,
+  fingerprint: string,
+): number {
+  if (!checkpoint) {
+    return 0;
+  }
+  if (checkpoint.fingerprint !== fingerprint) {
+    return 0;
+  }
+  return checkpoint.nextIndex;
+}
+
+export function recordPlatingCourseCompleted(
+  checkpoint: PlatingCheckpoint,
+  index: number,
+  courseId: string,
+  exitCode: number,
+  output: string,
+): PlatingCheckpoint {
+  const completed = checkpoint.completed.filter((entry) => entry.index !== index);
+  completed.push({ index, courseId, exitCode, output });
+  completed.sort((left, right) => left.index - right.index);
+  return {
+    fingerprint: checkpoint.fingerprint,
+    completed,
+    nextIndex: index + 1,
+  };
+}
+
+export function clearPlatingCheckpoint(session: SessionState): void {
+  if (session.platingCheckpoint !== undefined) {
+    delete session.platingCheckpoint;
+  }
+}
+
+export function invalidatePlatingCheckpoint(session: SessionState): void {
+  clearPlatingCheckpoint(session);
+}

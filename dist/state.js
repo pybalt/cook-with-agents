@@ -1,0 +1,295 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { redactSecrets, serializeSessionState } from "./secrets.js";
+const CURRENT_POINTER = "CURRENT";
+const DISHES_DIR = "dishes";
+const SAFE_SESSION_ID_PATTERN = /^[A-Za-z0-9TZ-]+$/;
+function pathEscapesRoot(root, target, allowEqual) {
+    const rel = relative(resolve(root), resolve(target));
+    if (!allowEqual && rel === "")
+        return true;
+    return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+function assertPathInsideRoot(root, target) {
+    if (pathEscapesRoot(root, target, false)) {
+        throw new Error(`Path escapes dishes root: ${target}`);
+    }
+}
+function assertPathInsideSession(sessionDirPath, target) {
+    if (pathEscapesRoot(sessionDirPath, target, true)) {
+        throw new Error(`Path escapes session directory: ${target}`);
+    }
+}
+export function assertKitchenDirContained(cwd, kitchenDir) {
+    const resolvedCwd = resolve(cwd);
+    const resolvedRoot = resolve(cwd, kitchenDir);
+    const rel = relative(resolvedCwd, resolvedRoot);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error(`kitchenDir "${kitchenDir}" must stay inside cwd "${cwd}"`);
+    }
+}
+export function isSafeSessionId(sessionId) {
+    return (!!sessionId &&
+        sessionId !== "." &&
+        sessionId !== ".." &&
+        !sessionId.includes("/") &&
+        !sessionId.includes("\\") &&
+        !sessionId.includes("..") &&
+        SAFE_SESSION_ID_PATTERN.test(sessionId));
+}
+export function assertSafeSessionId(sessionId) {
+    if (!isSafeSessionId(sessionId)) {
+        throw new Error(`Invalid session id: "${sessionId}"`);
+    }
+}
+export function harnessRoot(config) {
+    assertKitchenDirContained(config.cwd, config.kitchenDir);
+    return join(config.cwd, config.kitchenDir);
+}
+export function dishesRoot(config) {
+    return join(harnessRoot(config), DISHES_DIR);
+}
+export function sessionDir(config, sessionId) {
+    assertSafeSessionId(sessionId);
+    const root = resolve(dishesRoot(config));
+    const dir = resolve(root, sessionId);
+    assertPathInsideRoot(root, dir);
+    return dir;
+}
+export function ensureHarnessDir(config) {
+    const root = harnessRoot(config);
+    mkdirSync(root, { recursive: true });
+    mkdirSync(dishesRoot(config), { recursive: true });
+    return root;
+}
+function currentPointerPath(config) {
+    return join(harnessRoot(config), CURRENT_POINTER);
+}
+function readCurrentSessionIdRaw(config) {
+    const pointer = currentPointerPath(config);
+    if (!existsSync(pointer))
+        return null;
+    const id = readFileSync(pointer, "utf8").trim();
+    return id || null;
+}
+function clearCurrentSessionId(config) {
+    const pointer = currentPointerPath(config);
+    if (existsSync(pointer))
+        rmSync(pointer);
+}
+export function readCurrentSessionId(config) {
+    const pointer = currentPointerPath(config);
+    if (!existsSync(pointer))
+        return null;
+    const id = readFileSync(pointer, "utf8").trim();
+    if (!id)
+        return null;
+    assertSafeSessionId(id);
+    return id;
+}
+export function writeCurrentSessionId(config, sessionId) {
+    assertSafeSessionId(sessionId);
+    ensureHarnessDir(config);
+    writeFileSync(currentPointerPath(config), `${sessionId}\n`);
+}
+export function pathFor(config, sessionId, name) {
+    const dir = sessionDir(config, sessionId);
+    const target = resolve(dir, name);
+    assertPathInsideSession(dir, target);
+    return target;
+}
+export function harnessRelativePath(config, sessionId, name) {
+    return `${config.kitchenDir}/${DISHES_DIR}/${sessionId}/${name}`;
+}
+function newSessionId() {
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const suffix = randomBytes(2).toString("hex");
+    return `${stamp}-${suffix}`;
+}
+export function listSessionSummaries(config) {
+    const currentId = readCurrentSessionId(config);
+    return listSessions(config).map((entry) => {
+        const sessionPath = join(entry.path, "session.json");
+        let phase;
+        let lastVerdict;
+        if (existsSync(sessionPath)) {
+            const state = JSON.parse(readFileSync(sessionPath, "utf8"));
+            phase = state.phase;
+            lastVerdict = state.lastVerdict;
+        }
+        return {
+            id: entry.id,
+            mtimeMs: entry.mtimeMs,
+            phase,
+            lastVerdict,
+            isCurrent: entry.id === currentId,
+        };
+    });
+}
+export function setCurrentSessionId(config, sessionId) {
+    assertSafeSessionId(sessionId);
+    const dir = sessionDir(config, sessionId);
+    if (!existsSync(dir)) {
+        throw new Error(`Session not found: ${sessionId}`);
+    }
+    const sessionPath = pathFor(config, sessionId, "session.json");
+    if (!existsSync(sessionPath)) {
+        throw new Error(`Session missing session.json: ${sessionId}`);
+    }
+    writeCurrentSessionId(config, sessionId);
+}
+export function listSessions(config) {
+    const root = dishesRoot(config);
+    if (!existsSync(root))
+        return [];
+    return readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && isSafeSessionId(d.name))
+        .map((d) => {
+        const path = join(root, d.name);
+        return {
+            id: d.name,
+            path,
+            mtimeMs: statSync(path).mtimeMs,
+        };
+    })
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+}
+export function pruneSessions(config, protectId) {
+    if (protectId)
+        assertSafeSessionId(protectId);
+    ensureHarnessDir(config);
+    const now = Date.now();
+    const ttlMs = config.sessionTtlDays * 24 * 60 * 60 * 1000;
+    const deleted = [];
+    const root = resolve(dishesRoot(config));
+    const protectedIds = new Set();
+    if (protectId)
+        protectedIds.add(protectId);
+    const currentId = readCurrentSessionId(config);
+    if (currentId)
+        protectedIds.add(currentId);
+    const isProtected = (id) => protectedIds.has(id);
+    for (const entry of listSessions(config)) {
+        if (isProtected(entry.id))
+            continue;
+        if (now - entry.mtimeMs <= ttlMs)
+            continue;
+        assertPathInsideRoot(root, entry.path);
+        rmSync(entry.path, { recursive: true, force: true });
+        deleted.push(entry.id);
+    }
+    let remaining = listSessions(config);
+    while (remaining.length > config.maxSessions) {
+        const victim = remaining.find((s) => !isProtected(s.id));
+        if (!victim)
+            break;
+        assertPathInsideRoot(root, victim.path);
+        rmSync(victim.path, { recursive: true, force: true });
+        deleted.push(victim.id);
+        remaining = listSessions(config);
+    }
+    const currentIdRaw = readCurrentSessionIdRaw(config);
+    if (currentIdRaw && deleted.includes(currentIdRaw)) {
+        clearCurrentSessionId(config);
+    }
+    return deleted;
+}
+export function loadSession(config) {
+    const sessionId = readCurrentSessionId(config);
+    if (!sessionId)
+        return null;
+    const sessionPath = pathFor(config, sessionId, "session.json");
+    if (!existsSync(sessionPath))
+        return null;
+    const state = JSON.parse(readFileSync(sessionPath, "utf8"));
+    if (!state.sessionId) {
+        state.sessionId = sessionId;
+    }
+    else {
+        assertSafeSessionId(state.sessionId);
+    }
+    return state;
+}
+export function saveSession(config, session) {
+    assertSafeSessionId(session.sessionId);
+    ensureHarnessDir(config);
+    mkdirSync(sessionDir(config, session.sessionId), { recursive: true });
+    session.updatedAt = new Date().toISOString();
+    writeFileSync(pathFor(config, session.sessionId, "session.json"), serializeSessionState(session));
+    writeCurrentSessionId(config, session.sessionId);
+}
+export function initSession(config, spec) {
+    ensureHarnessDir(config);
+    const sessionId = newSessionId();
+    const dir = sessionDir(config, sessionId);
+    mkdirSync(dir, { recursive: true });
+    const session = {
+        sessionId,
+        spec,
+        phase: "plan",
+        iteration: 0,
+        sliceIndex: 0,
+        fixAttempts: 0,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+    };
+    writeFileSync(pathFor(config, sessionId, "SPEC.md"), `# Spec\n\n${spec}\n`);
+    writeFileSync(pathFor(config, sessionId, "PLAN.md"), `# Plan\n\n- [ ] Initial planning pending\n`);
+    writeFileSync(pathFor(config, sessionId, "REVIEW.md"), `# Review\n\n`);
+    saveSession(config, session);
+    return session;
+}
+export function readReviewBody(config, session) {
+    const reviewPath = pathFor(config, session.sessionId, "REVIEW.md");
+    if (!existsSync(reviewPath))
+        return "";
+    const content = readFileSync(reviewPath, "utf8");
+    const headerEnd = content.indexOf("\n\n");
+    return headerEnd >= 0 ? content.slice(headerEnd + 2).trimEnd() : content.trim();
+}
+export function writeReview(config, session, body) {
+    writeFileSync(pathFor(config, session.sessionId, "REVIEW.md"), `# Review\n\n${redactSecrets(body, config.apiKey)}\n`);
+}
+export function parseVerdict(text) {
+    const matches = [...text.matchAll(/^\s*VERDICT:\s*(PASS|FAIL|DONE)\b/gim)];
+    if (matches.length === 0)
+        return null;
+    return matches[matches.length - 1][1].toUpperCase();
+}
+/** Mark the checklist row for `sliceIndex` as [x]. On finalize, clear Current Step to recipe-complete. */
+export function markPlanSliceComplete(planMarkdown, sliceIndex, options) {
+    const sliceRe = new RegExp(`^(\\s*-\\s*)\\[ \\](\\s*Step\\s+${sliceIndex}\\b.*)$`, "im");
+    let next = planMarkdown.replace(sliceRe, "$1[x]$2");
+    if (options?.finalize) {
+        next = next.replace(/## Current Step\s*\n[\s\S]*$/m, "## Current Step\n\n(none — recipe complete)\n");
+    }
+    return next;
+}
+export function completeCurrentPlanSlice(config, session, options) {
+    const planPath = pathFor(config, session.sessionId, "PLAN.md");
+    if (!existsSync(planPath))
+        return;
+    const before = readFileSync(planPath, "utf8");
+    const after = markPlanSliceComplete(before, session.sliceIndex, options);
+    if (after !== before) {
+        writeFileSync(planPath, after);
+    }
+}
+export function formatLogLine(message, iso = new Date().toISOString()) {
+    return `[cook ${iso}] ${message}\n`;
+}
+export function log(config, session, message) {
+    const safeMessage = redactSecrets(message, config.apiKey);
+    const line = formatLogLine(safeMessage);
+    process.stdout.write(line);
+    if (!session)
+        return;
+    const dir = sessionDir(config, session.sessionId);
+    if (!existsSync(dir))
+        return;
+    const logPath = pathFor(config, session.sessionId, "run.log");
+    const prev = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+    writeFileSync(logPath, prev + line);
+}
+//# sourceMappingURL=state.js.map

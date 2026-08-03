@@ -7,6 +7,7 @@ interface FileConfig {
   chef?: ModelConfig;
   cook?: ModelConfig;
   taster?: ModelConfig;
+  forager?: ModelConfig;
   cwd?: string;
   kitchenDir?: string;
   testCommand?: string;
@@ -15,7 +16,13 @@ interface FileConfig {
   maxIterations?: number;
   maxFixAttemptsPerSlice?: number;
   maxParallelSteps?: number;
+  maxParallelForagers?: number;
+  maxBurners?: number;
+  maxBurnerIterations?: number;
   maxTransportRetries?: number;
+  maxSupervisorRestartsWithoutProgress?: number;
+  maxSupervisorRestartsWithoutPlanProgress?: number;
+  supervisorBackoffMaxMs?: number;
   persistExecutorSession?: boolean;
   sessionTtlDays?: number;
   maxSessions?: number;
@@ -40,6 +47,72 @@ function parseMaxTransportRetries(value: unknown, source: string): number {
   }
   if (value < 0) {
     throw new Error(`${source} maxTransportRetries must be an integer >= 0`);
+  }
+  return value;
+}
+
+function parseMaxSupervisorRestartsWithoutProgress(value: unknown, source: string): number {
+  if (value === undefined) return 5;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxSupervisorRestartsWithoutProgress must be an integer >= 0`);
+  }
+  if (value < 0) {
+    throw new Error(`${source} maxSupervisorRestartsWithoutProgress must be an integer >= 0`);
+  }
+  return value;
+}
+
+function parseMaxSupervisorRestartsWithoutPlanProgress(value: unknown, source: string): number {
+  if (value === undefined) return 10;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxSupervisorRestartsWithoutPlanProgress must be an integer >= 0`);
+  }
+  if (value < 0) {
+    throw new Error(`${source} maxSupervisorRestartsWithoutPlanProgress must be an integer >= 0`);
+  }
+  return value;
+}
+
+function parseMaxParallelForagers(value: unknown, source: string): number {
+  if (value === undefined) return 4;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxParallelForagers must be an integer >= 1`);
+  }
+  if (value < 1) {
+    throw new Error(`${source} maxParallelForagers must be an integer >= 1`);
+  }
+  return value;
+}
+
+function parseMaxBurners(value: unknown, source: string): number {
+  if (value === undefined) return 2;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxBurners must be an integer >= 0`);
+  }
+  if (value < 0) {
+    throw new Error(`${source} maxBurners must be an integer >= 0`);
+  }
+  return value;
+}
+
+function parseSupervisorBackoffMaxMs(value: unknown, source: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} supervisorBackoffMaxMs must be an integer > 0`);
+  }
+  if (value <= 0) {
+    throw new Error(`${source} supervisorBackoffMaxMs must be an integer > 0`);
+  }
+  return value;
+}
+
+function parseMaxBurnerIterations(value: unknown, source: string): number {
+  if (value === undefined) return 5;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${source} maxBurnerIterations must be an integer >= 1`);
+  }
+  if (value < 1) {
+    throw new Error(`${source} maxBurnerIterations must be an integer >= 1`);
   }
   return value;
 }
@@ -86,12 +159,18 @@ export function parseArgs(argv: string[]): {
   cwd: string;
   chef?: ModelConfig;
   cook?: ModelConfig;
+  forager?: ModelConfig;
   testCommands: string[];
   maxIterations?: number;
   maxParallelSteps?: number;
+  maxForagers?: number;
+  maxBurners?: number;
+  briefFile?: string;
   resume: boolean;
   resumeSessionId?: string;
   dishId?: string;
+  takeoverStale: boolean;
+  statusKind?: "dish" | "probe";
   force: boolean;
   dryRun: boolean;
   help: boolean;
@@ -101,12 +180,18 @@ export function parseArgs(argv: string[]): {
   let cwd = process.cwd();
   let chef: ModelConfig | undefined;
   let cook: ModelConfig | undefined;
+  let forager: ModelConfig | undefined;
   let testCommands: string[] = [];
   let maxIterations: number | undefined;
   let maxParallelSteps: number | undefined;
+  let maxForagers: number | undefined;
+  let maxBurners: number | undefined;
+  let briefFile: string | undefined;
   let resume = false;
   let resumeSessionId: string | undefined;
   let dishId: string | undefined;
+  let takeoverStale = false;
+  let statusKind: "dish" | "probe" | undefined;
   let force = false;
   let dryRun = false;
   let help = false;
@@ -125,6 +210,10 @@ export function parseArgs(argv: string[]): {
       case "--cook":
       case "-c":
         cook = parseModelArg(argv[++i] ?? "");
+        break;
+      case "--forager":
+      case "-f":
+        forager = parseModelArg(argv[++i] ?? "");
         break;
       case "--cwd":
         cwd = resolve(argv[++i] ?? cwd);
@@ -147,6 +236,27 @@ export function parseArgs(argv: string[]): {
       case "--max-parallel-steps":
         maxParallelSteps = Number(argv[++i]);
         break;
+      case "--max-foragers":
+        maxForagers = Number(argv[++i]);
+        break;
+      case "--max-burners":
+        maxBurners = Number(argv[++i]);
+        break;
+      case "--brief-file":
+        briefFile = resolve(argv[++i] ?? "");
+        break;
+      case "--dish":
+        if (statusKind === "probe") {
+          throw new Error("status accepts --dish or --probe, not both");
+        }
+        statusKind = "dish";
+        break;
+      case "--probe":
+        if (statusKind === "dish") {
+          throw new Error("status accepts --dish or --probe, not both");
+        }
+        statusKind = "probe";
+        break;
       case "--resume":
       case "-r":
         resume = true;
@@ -160,6 +270,9 @@ export function parseArgs(argv: string[]): {
       case "--dry-run":
         dryRun = true;
         break;
+      case "--takeover-stale":
+        takeoverStale = true;
+        break;
       default:
         if (arg.startsWith("-")) {
           throw new Error(`Unknown flag: ${arg}`);
@@ -170,7 +283,9 @@ export function parseArgs(argv: string[]): {
             arg === "sessions" ||
             arg === "status" ||
             arg === "wait" ||
-            arg === "integrate")
+            arg === "integrate" ||
+            arg === "investigate" ||
+            arg === "probes")
         ) {
           command = arg === "sessions" ? "dishes" : arg;
           if (
@@ -192,16 +307,43 @@ export function parseArgs(argv: string[]): {
     cwd,
     chef,
     cook,
+    forager,
     testCommands,
     maxIterations,
     maxParallelSteps,
+    maxForagers,
+    maxBurners,
+    briefFile,
     resume,
     resumeSessionId,
     dishId,
+    takeoverStale,
+    statusKind,
     force,
     dryRun,
     help,
   };
+}
+
+export function resolveInvestigateBrief(input: {
+  positionalBrief?: string;
+  briefFile?: string;
+}): string {
+  const positional = input.positionalBrief?.trim() ?? "";
+  const briefFile = input.briefFile?.trim() ?? "";
+  if (positional && briefFile) {
+    throw new Error("investigate accepts a positional brief or --brief-file, not both");
+  }
+  if (!positional && !briefFile) {
+    throw new Error("investigate requires a positional brief or --brief-file");
+  }
+  if (briefFile) {
+    if (!existsSync(briefFile)) {
+      throw new Error(`--brief-file not found: ${briefFile}`);
+    }
+    return readFileSync(briefFile, "utf8");
+  }
+  return positional;
 }
 
 export function parseTestCommandArgv(command: string): string[] {
@@ -405,12 +547,13 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     };
   }
 
-  if (parsed.command === "dishes" || parsed.command === "status") {
+  if (parsed.command === "dishes" || parsed.command === "status" || parsed.command === "probes") {
     return {
       ...defaultConfig(parsed.cwd),
       command: parsed.command,
       cwd: parsed.cwd,
       kitchenDir,
+      statusKind: parsed.statusKind,
       resume: false,
       force: false,
       dryRun: false,
@@ -421,18 +564,111 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
   }
 
   if (parsed.command === "wait" || parsed.command === "integrate") {
+    const resolvedMaxSupervisorRestartsWithoutProgress = parseMaxSupervisorRestartsWithoutProgress(
+      fileConfig.maxSupervisorRestartsWithoutProgress,
+      "config",
+    );
+    const resolvedMaxSupervisorRestartsWithoutPlanProgress =
+      parseMaxSupervisorRestartsWithoutPlanProgress(
+        fileConfig.maxSupervisorRestartsWithoutPlanProgress,
+        "config",
+      );
+    const resolvedSupervisorBackoffMaxMs = parseSupervisorBackoffMaxMs(
+      fileConfig.supervisorBackoffMaxMs,
+      "config",
+    );
     return {
       ...defaultConfig(parsed.cwd),
       command: parsed.command,
       cwd: parsed.cwd,
       kitchenDir,
       dishId: parsed.dishId,
+      takeoverStale: parsed.takeoverStale,
       resume: false,
       force: false,
       dryRun: false,
       help: false,
       spec: "",
-      apiKey: "",
+      apiKey: process.env.CURSOR_API_KEY ?? "",
+      maxSupervisorRestartsWithoutProgress: resolvedMaxSupervisorRestartsWithoutProgress,
+      maxSupervisorRestartsWithoutPlanProgress: resolvedMaxSupervisorRestartsWithoutPlanProgress,
+      supervisorBackoffMaxMs: resolvedSupervisorBackoffMaxMs,
+    };
+  }
+
+  if (parsed.command === "investigate") {
+    const apiKey = process.env.CURSOR_API_KEY;
+    if (!apiKey) {
+      throw new Error("CURSOR_API_KEY is required");
+    }
+
+    const chef =
+      parsed.chef ??
+      fileConfig.chef ??
+      { id: "grok-4.5" };
+
+    const cook =
+      parsed.cook ??
+      fileConfig.cook ??
+      {
+        id: "composer-2.5",
+        params: [{ id: "fast", value: "false" }],
+      };
+
+    const forager = parsed.forager ?? fileConfig.forager ?? cook;
+    const resolvedMaxParallelForagers = parseMaxParallelForagers(
+      parsed.maxForagers ?? fileConfig.maxParallelForagers,
+      parsed.maxForagers !== undefined ? "--max-foragers" : "config",
+    );
+    const resolvedMaxBurners = parseMaxBurners(
+      parsed.maxBurners ?? fileConfig.maxBurners,
+      parsed.maxBurners !== undefined ? "--max-burners" : "config",
+    );
+    const resolvedMaxBurnerIterations = parseMaxBurnerIterations(
+      fileConfig.maxBurnerIterations,
+      "config",
+    );
+    const provider = parseProviderId(fileConfig.provider);
+    const brief =
+      parsed.resume && !parsed.spec.trim() && !parsed.briefFile
+        ? ""
+        : resolveInvestigateBrief({
+            positionalBrief: parsed.spec,
+            briefFile: parsed.briefFile,
+          });
+
+    return {
+      command: "investigate",
+      chef,
+      cook,
+      forager,
+      cwd: parsed.cwd,
+      kitchenDir,
+      testCommand: "npm test",
+      testCommands: parsed.testCommands.length > 0 ? parsed.testCommands : ["npm test"],
+      platingCourses: [{ kind: "command", command: "npm test" }],
+      maxIterations: parsed.maxIterations ?? fileConfig.maxIterations ?? 30,
+      maxFixAttemptsPerSlice: fileConfig.maxFixAttemptsPerSlice ?? 5,
+      maxParallelSteps: parseMaxParallelSteps(
+        parsed.maxParallelSteps ?? fileConfig.maxParallelSteps,
+        parsed.maxParallelSteps !== undefined ? "--max-parallel-steps" : "config",
+      ),
+      maxParallelForagers: resolvedMaxParallelForagers,
+      maxBurners: resolvedMaxBurners,
+      maxBurnerIterations: resolvedMaxBurnerIterations,
+      maxTransportRetries: parseMaxTransportRetries(fileConfig.maxTransportRetries, "config"),
+      persistExecutorSession: fileConfig.persistExecutorSession ?? true,
+      sessionTtlDays: fileConfig.sessionTtlDays ?? 15,
+      maxSessions: fileConfig.maxSessions ?? 20,
+      apiKey,
+      provider,
+      resume: parsed.resume,
+      probeId: parsed.resumeSessionId,
+      briefFile: parsed.briefFile,
+      force: parsed.force,
+      dryRun: parsed.dryRun,
+      help: false,
+      spec: brief,
     };
   }
 
@@ -475,6 +711,19 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     fileConfig.maxTransportRetries,
     "config",
   );
+  const resolvedMaxSupervisorRestartsWithoutProgress = parseMaxSupervisorRestartsWithoutProgress(
+    fileConfig.maxSupervisorRestartsWithoutProgress,
+    "config",
+  );
+  const resolvedMaxSupervisorRestartsWithoutPlanProgress =
+    parseMaxSupervisorRestartsWithoutPlanProgress(
+      fileConfig.maxSupervisorRestartsWithoutPlanProgress,
+      "config",
+    );
+  const resolvedSupervisorBackoffMaxMs = parseSupervisorBackoffMaxMs(
+    fileConfig.supervisorBackoffMaxMs,
+    "config",
+  );
 
   return {
     command: "run",
@@ -491,6 +740,9 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       fileConfig.maxFixAttemptsPerSlice ?? 5,
     maxParallelSteps: resolvedMaxParallelSteps,
     maxTransportRetries: resolvedMaxTransportRetries,
+    maxSupervisorRestartsWithoutProgress: resolvedMaxSupervisorRestartsWithoutProgress,
+    maxSupervisorRestartsWithoutPlanProgress: resolvedMaxSupervisorRestartsWithoutPlanProgress,
+    supervisorBackoffMaxMs: resolvedSupervisorBackoffMaxMs,
     persistExecutorSession: fileConfig.persistExecutorSession ?? true,
     sessionTtlDays: fileConfig.sessionTtlDays ?? 15,
     maxSessions: fileConfig.maxSessions ?? 20,
@@ -498,6 +750,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     provider,
     resume: parsed.resume,
     resumeSessionId: parsed.resumeSessionId,
+    takeoverStale: parsed.takeoverStale,
     force: parsed.force,
     dryRun: parsed.dryRun,
     help: false,
@@ -521,6 +774,8 @@ function defaultConfig(cwd: string): GrillConfig {
     maxFixAttemptsPerSlice: 5,
     maxParallelSteps: 4,
     maxTransportRetries: 3,
+    maxSupervisorRestartsWithoutProgress: 5,
+    maxSupervisorRestartsWithoutPlanProgress: 10,
     persistExecutorSession: true,
     sessionTtlDays: 15,
     maxSessions: 20,
@@ -538,10 +793,15 @@ Usage:
   cook status [options]
   cook wait [dishId] [options]
   cook integrate [dishId] [options]
+  cook investigate "<brief>" [options]
+  cook investigate --brief-file <path> [options]
+  cook investigate --resume [probeId] [options]
+  cook probes [options]
 
 Options:
   -H, --chef <id[:param=value]>          Planner/reviewer model (default: grok-4.5)
   -c, --cook <id[:param=value]>         Implementer/fixer model (default: composer-2.5:fast=false)
+  -f, --forager <id[:param=value]>      Forager model for investigate (default: cook model)
   -t, --test <command...>                Plating command (repeatable; order preserved).
                                          Each --test collects argv tokens until the next
                                          flag. Tokenized without a shell, spawned with
@@ -552,6 +812,9 @@ Options:
       --cwd <path>                       Target repo root (default: cwd)
       --max-iterations <n>               Loop cap (default: 30)
       --max-parallel-steps <n>           Max Steps per rank (default: 4)
+      --max-foragers <n>                 Max concurrent forager angles (default: 4)
+      --max-burners <n>                  Max burner angles per probe (default: 2)
+      --brief-file <path>                Read investigate brief from disk (cmd-friendly)
   -r, --resume [dishId]                  Resume .kitchen/CURRENT, or set CURRENT to
                                          dishId then resume (id must be safe and exist)
       --force                            With --resume on a failed dish, restart the
@@ -560,6 +823,11 @@ Options:
                                          BLOCKED / max-fix reason.
       --dry-run                          Chef plans only (writes PLAN), prints PLAN path,
                                          exits 0 — no cook, plating, or review/fix loop
+      --takeover-stale                   When kitchen.lock v2 shows a live holder PID with a
+                                         stale heartbeat, request cooperative shutdown and
+                                         reclaim the lock after grace if still hung. Without
+                                         this flag, a second cook exits without stealing a live
+                                         lock (default: false).
   -h, --help
 
 Plating commands (--test / config testCommand / testCommands):
@@ -588,20 +856,54 @@ Dishes:
                      lastVerdict); marks CURRENT
   cook status        Summary of the CURRENT dish (phase, sliceIndex, paths); exits
                      non-zero if no CURRENT dish
-  cook wait [dishId] Block until a dish settles, then print its Service summary
-                     (not yet implemented)
+  cook wait [dishId] Block until a dish settles, resuming non-terminal dishes with
+                     transport backoff and a progress circuit breaker, then print its
+                     Service summary
   cook integrate [dishId]
                      Merge a finished dish parent worktree into the original checkout
                      (not yet implemented)
 
+Probes:
+  cook investigate "<brief>"
+                     Open a read-only probe: chef plans angles, foragers investigate,
+                     burners experiment in sandboxes, chef synthesizes FINDINGS.md.
+                     Phases: plan-angles → forage → review-burners → synthesize → done.
+                     Every probe includes a mandatory web angle; if the chef omits one,
+                     the harness injects web-context from the brief.
+                     Burner angles require a focal test: pass --test with the command
+                     to run (first --test is focal; additional --test values are
+                     regression tests). Without --test, burners are not planned.
+  cook investigate --brief-file <path>
+                     Same as positional brief; use on Windows cmd where $(cat ...) fails.
+                     Pass a positional brief or --brief-file, not both.
+  cook investigate --resume [probeId]
+                     Resume .kitchen/CURRENT_PROBE, or set CURRENT_PROBE to probeId
+                     then resume (id must be safe and exist)
+  cook probes        List probes under .kitchen/probes/ (id, mtime, phase); marks
+                     CURRENT_PROBE
+  cook status --probe
+                     Summary of the CURRENT probe (phase, paths); exits non-zero if
+                     no CURRENT_PROBE. Use --dish to force the dish summary instead.
+                     With no flag, status picks the most recently updated of CURRENT
+                     and CURRENT_PROBE.
+
 Process lock:
   Only one cook process may write kitchen state. An exclusive lock on
-  .kitchen/kitchen.lock (under --cwd) is held for the run; another live cook exits
-  non-zero (message includes holder pid). Stale locks from dead PIDs are reclaimed
-  on the next run.
+  .kitchen/kitchen.lock (under --cwd) is held for the run as kitchen.lock v2 JSON
+  (ownerToken, pid, dishId?, cwd, startedAt, heartbeatAt). The holder refreshes
+  heartbeat while running and releases on exit. Another live cook exits non-zero
+  (message includes holder pid). Dead-PID locks are reclaimed on the next acquire;
+  legacy plain-PID files are migrated to v2. A live holder is never stolen solely
+  because heartbeat is stale — without --takeover-stale the challenger requests
+  cooperative shutdown, waits a short grace, then exits without becoming owner.
+  Use --takeover-stale to become owner after cooperative shutdown clears a stale
+  hung holder (holder PID exited after grace). A live holder PID after grace is
+  never stolen, even with --takeover-stale.
 
 Environment:
-  CURSOR_API_KEY                         Required for cook runs (not dishes/status).
+  CURSOR_API_KEY                         Required for cook runs and investigate (not
+                                         dishes, probes, or status). Also required for
+                                         cook wait when resuming a non-terminal dish.
                                          Set in the environment; never commit this value.
 
 Agent providers:
@@ -614,15 +916,21 @@ then oldest dishes beyond maxSessions (default 20). The active/resumed dish is n
 pruned.
 
 Config file (optional): cook.config.json or .cook.config.json in --cwd
-  Keys: chef, cook, taster (optional taster model; defaults to cook), provider (default cursor),
-  kitchenDir (default .kitchen), testCommand, testCommands, platingCourses, maxIterations,
-  maxFixAttemptsPerSlice, maxParallelSteps (default 4), maxTransportRetries (default 3),
-  persistExecutorSession, sessionTtlDays, maxSessions
+  Keys: chef, cook, taster (optional taster model; defaults to cook), forager (defaults to
+  cook), provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands,
+  platingCourses, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4),
+  maxParallelForagers (default 4), maxBurners (default 2), maxBurnerIterations (default 5),
+  maxTransportRetries (default 3), maxSupervisorRestartsWithoutProgress (default 5),
+  maxSupervisorRestartsWithoutPlanProgress (default 10; stops a dish that keeps
+  iterating without completing a plan step), supervisorBackoffMaxMs (optional cap on
+  wait transport backoff), persistExecutorSession, sessionTtlDays, maxSessions
   platingCourses: ordered list of plating courses. Each entry is either
     { "kind": "command", "command": "<argv string>" } or
     { "kind": "taster", "brief": "<verify-only brief>", "label": "<optional log label>" }.
   When platingCourses is absent, testCommand / testCommands map to command courses.
   CLI --test overrides command entries only and keeps config taster entries.
+  Non-idempotent external commands need their own idempotency — a crash between command
+  effect and checkpoint write cannot be exactly-once.
   testCommand / testCommands use the same argv tokenization and shell: false spawn rules
   as --test. Do not store API keys in config files; use CURSOR_API_KEY instead.
 
@@ -633,6 +941,8 @@ Examples:
   cook --resume 20260101T000000Z-aaaa
   cook dishes
   cook status
+  cook probes
+  cook investigate "Why does rank scheduling stall?"
   cook wait
   cook integrate
   cook "Finish checkout flow" --resume --cwd ./my-app

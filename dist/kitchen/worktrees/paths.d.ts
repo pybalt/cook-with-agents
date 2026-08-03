@@ -1,0 +1,12 @@
+export { assertSafeStepId } from "./layout.js";
+export declare function assertPathInsideDishSession(dishSessionDir: string, targetPath: string): void;
+export declare function dishTreesRoot(dishSessionDir: string): string;
+export declare function parentWorktreePath(dishSessionDir: string): string;
+export declare function childWorktreePath(dishSessionDir: string, stepId: string): string;
+export declare function parentBranchName(sessionId: string): string;
+export declare function childBranchName(sessionId: string, stepId: string): string;
+export declare function ensureTreesRootDir(dishSessionDir: string): string;
+export declare function isPathInsideDishSession(dishSessionDir: string, targetPath: string): boolean;
+export declare function worktreePathHoldingBranch(gitListOutput: string, branch: string): string | null;
+export declare function isRegisteredWorktreePath(gitListOutput: string, targetPath: string): boolean;
+export declare function worktreeHasGitMarker(path: string): boolean;

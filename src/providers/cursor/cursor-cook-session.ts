@@ -66,7 +66,7 @@ export class CursorCookSession implements CookSessionPort {
     };
   }
 
-  private notifySessionId(sessionId: string): void {
+  private notifySessionId(sessionId: string | undefined): void {
     this.params.onSessionIdChange?.(sessionId);
   }
 
@@ -74,10 +74,12 @@ export class CursorCookSession implements CookSessionPort {
     const agent = this.agent;
     if (!agent) return;
     this.agent = null;
+    this.existingSessionId = undefined;
     try {
       await agent[Symbol.asyncDispose]();
     } catch {
     }
+    this.notifySessionId(undefined);
   }
 
   private async createFreshAgent(reason: string): Promise<void> {

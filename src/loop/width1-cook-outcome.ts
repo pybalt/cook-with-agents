@@ -1,8 +1,10 @@
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   appendRecoveryNotes,
+  forgetExecutorAgentId,
   log,
   saveSession,
+  setSessionRecovery,
   writeReview,
 } from "../kitchen/state.js";
 import { finalizeDishTerminalState } from "../kitchen/service-summary.js";
@@ -28,6 +30,21 @@ function writeCookBlockedReview(
     session,
     `## Cook BLOCKED (${phase})\n\n${blockedLine}\n`,
   );
+}
+
+function setMergeAuditRecovery(
+  session: SessionState,
+  scope: "child" | "parent",
+  stepId: string,
+  cause: "transport" | "invalid-agent-output",
+): void {
+  setSessionRecovery(session, {
+    intent: scope === "child" ? "retry-child-audit" : "retry-parent-audit",
+    cause,
+    stepId,
+    attempts: session.recovery?.attempts ?? 0,
+    madeProgress: false,
+  });
 }
 
 export function handleWidth1CookOutcome(
@@ -73,6 +90,26 @@ export function handleWidth1CookOutcome(
         `merge audit FIX on parent for step ${outcome.stepId} — parent progress kept, children merged and removed`,
       );
       return "stop";
+    case "audit-invalid-output":
+      setMergeAuditRecovery(session, outcome.scope, outcome.stepId, "invalid-agent-output");
+      session.phase = "recovery";
+      saveSession(config, session);
+      log(
+        config,
+        session,
+        `merge audit invalid output on ${outcome.scope} for step ${outcome.stepId} — recovery`,
+      );
+      return "stop";
+    case "audit-transport-exhausted":
+      setMergeAuditRecovery(session, outcome.scope, outcome.stepId, "transport");
+      session.phase = "recovery";
+      saveSession(config, session);
+      log(
+        config,
+        session,
+        `merge audit transport exhausted on ${outcome.scope} for step ${outcome.stepId} — recovery`,
+      );
+      return "stop";
     case "audit-rollback":
       session.phase = "recovery";
       saveSession(config, session);
@@ -88,10 +125,19 @@ export function handleWidth1CookOutcome(
       log(config, session, "shutdown interrupted rank cook — dish in recovery");
       return "stop";
     case "transport-exhausted":
+      setSessionRecovery(session, {
+        intent: "continue-rank",
+        cause: "transport",
+        stepId: outcome.stepId,
+        attempts: session.recovery?.attempts ?? 0,
+        madeProgress: outcome.madeProgress,
+      });
+      forgetExecutorAgentId(session, outcome.stepId);
       escalateTransportExhaustion(
         config,
         session,
         `rank ${phase} on step ${outcome.stepId}`,
+        "continue-rank",
       );
       return "stop";
     case "cook-failed":
@@ -99,6 +145,14 @@ export function handleWidth1CookOutcome(
         session,
         `Rank ${phase} failed on step "${outcome.stepId}"; child worktree retained for resume`,
       );
+      setSessionRecovery(session, {
+        intent: "continue-rank",
+        cause: "infrastructure",
+        stepId: outcome.stepId,
+        attempts: session.recovery?.attempts ?? 0,
+        madeProgress: outcome.madeProgress,
+      });
+      forgetExecutorAgentId(session, outcome.stepId);
       session.phase = "recovery";
       saveSession(config, session);
       log(config, session, `rank cook failed on step ${outcome.stepId} — dish in recovery`);

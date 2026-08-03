@@ -1,0 +1,694 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { RecoverableSessionError } from "../agents/errors.js";
+import { createAgentProvider } from "../agents/create-agent-provider.js";
+import type { AgentRunHooks } from "../agents/hooks.js";
+import { acquireHarnessLock, type HarnessLock } from "../kitchen/lock.js";
+import { createProcessGitRunner, removeSandboxWorktree } from "../kitchen/worktrees/index.js";
+import { runArgvCommand } from "../plating/command-course.js";
+import {
+  buildAnglesPrompt,
+  buildSynthesizePrompt,
+} from "../prompts/prompts.js";
+import type { AngleAdjustment, AngleLimits } from "./angles-parse.js";
+import {
+  AnglesValidationError,
+  ensureWebAngle,
+  parseAngles,
+  validateAngles,
+} from "./angles-parse.js";
+import { reviewBurners, type BurnerReviewPorts } from "./burner-review.js";
+import { reconcileOrphanSandboxes, runBurner, type BurnerSandboxPorts } from "./burner-sandbox.js";
+import {
+  formatBlockedAnglesBlock,
+  formatBurnerVerdictsBlock,
+  writeAngleReport,
+  writeFindings,
+} from "./findings-format.js";
+import { runForagerPool } from "./forager-pool.js";
+import type { ForagerPoolPorts } from "./probe-ports.js";
+import {
+  initProbe,
+  loadProbeById,
+  logProbe,
+  probeDir,
+  probeHarnessRelativePath,
+  probePathFor,
+  pruneProbes,
+  resolveProbeId,
+  saveProbe,
+  writeCurrentProbeId,
+} from "./probe-state.js";
+import type { ForagerSpec, ProbePhase, ProbeSessionState } from "../types/probe.js";
+import type { GrillConfig, GrillRunOptions } from "../types/types.js";
+import { accumulateSessionUsage } from "../types/usage.js";
+
+type ProbeSessionWithFailure = ProbeSessionState & { failureReason?: string };
+
+type ProbeTransportOutcome<T> =
+  | { status: "ok"; value: T }
+  | { status: "exhausted" };
+
+class ProbeTransportExhaustedError extends Error {
+  constructor(phaseLabel: string) {
+    super(`transport retries exhausted during ${phaseLabel}`);
+    this.name = "ProbeTransportExhaustedError";
+  }
+}
+
+export interface ProbeLoopPorts {
+  runChef(prompt: string): Promise<string>;
+  foragerPool: ForagerPoolPorts;
+  burnerSandbox: BurnerSandboxPorts;
+  acquireHarnessLock(config: GrillConfig): HarnessLock;
+}
+
+export type ProbeLoopRunOptions = GrillRunOptions & {
+  probePorts?: ProbeLoopPorts;
+};
+
+function transportBackoffMs(attempt: number): number {
+  return Math.min(100 * 2 ** Math.max(attempt - 1, 0), 1000);
+}
+
+async function runProbeWithTransportRetry<T>(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  phaseLabel: string,
+  fn: () => Promise<T>,
+): Promise<ProbeTransportOutcome<T>> {
+  const budget = config.maxTransportRetries;
+  let attempt = 0;
+
+  while (true) {
+    try {
+      return { status: "ok", value: await fn() };
+    } catch (err) {
+      if (!(err instanceof RecoverableSessionError)) {
+        throw err;
+      }
+
+      attempt += 1;
+      saveProbe(config, probe);
+      logProbe(config, probe, `transport stall — retrying ${phaseLabel} (${attempt}/${budget})`);
+
+      if (attempt >= budget) {
+        logProbe(
+          config,
+          probe,
+          `transport retries exhausted for ${phaseLabel} — probe failed`,
+        );
+        return { status: "exhausted" };
+      }
+
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, transportBackoffMs(attempt)));
+    }
+  }
+}
+
+export function parseAnglesVerdict(text: string): "READY" | "BLOCKED" | null {
+  const matches = [...text.matchAll(/^\s*ANGLES:\s*(READY|BLOCKED)\b/gim)];
+  if (matches.length === 0) {
+    return null;
+  }
+  return matches[matches.length - 1]![1]!.toUpperCase() as "READY" | "BLOCKED";
+}
+
+export function parseProbeVerdict(text: string): "DONE" | "BLOCKED" | null {
+  const matches = [...text.matchAll(/^\s*PROBE:\s*(DONE|BLOCKED)\b/gim)];
+  if (matches.length === 0) {
+    return null;
+  }
+  return matches[matches.length - 1]![1]!.toUpperCase() as "DONE" | "BLOCKED";
+}
+
+function angleLimits(config: GrillConfig): AngleLimits {
+  return {
+    maxForagers: config.maxParallelForagers ?? 4,
+    maxBurners: config.maxBurners ?? 2,
+    maxBurnerIterations: config.maxBurnerIterations ?? 5,
+  };
+}
+
+function hasFocalTest(config: GrillConfig): boolean {
+  return config.testCommands.length > 0 && config.testCommands[0]!.trim().length > 0;
+}
+
+function focalTestLabel(config: GrillConfig): string {
+  return config.testCommands[0] ?? config.testCommand;
+}
+
+function regressionTestsLabel(config: GrillConfig): string {
+  const regression = config.testCommands.slice(1);
+  if (regression.length === 0) {
+    return "(none)";
+  }
+  return regression.join(", ");
+}
+
+function countAngleSources(specs: readonly ForagerSpec[]): {
+  codebase: number;
+  web: number;
+  burner: number;
+} {
+  let codebase = 0;
+  let web = 0;
+  let burner = 0;
+  for (const spec of specs) {
+    if (spec.source === "codebase") codebase += 1;
+    if (spec.source === "web") web += 1;
+    if (spec.source === "burner") burner += 1;
+  }
+  return { codebase, web, burner };
+}
+
+function formatAnglePlanLog(specs: readonly ForagerSpec[]): string {
+  const counts = countAngleSources(specs);
+  return `angles ready — ${specs.length} foragers (${counts.codebase} codebase, ${counts.web} web, ${counts.burner} burner)`;
+}
+
+function logAngleAdjustments(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  adjustments: readonly AngleAdjustment[],
+): void {
+  let loggedNoFocalTest = false;
+  for (const adjustment of adjustments) {
+    if (adjustment.kind === "injected-web") {
+      logProbe(config, probe, "injected mandatory web angle — chef omitted one");
+      continue;
+    }
+    if (adjustment.kind === "dropped-burner" && adjustment.detail.includes("no focal test")) {
+      if (!loggedNoFocalTest) {
+        logProbe(config, probe, "no focal test — burner angles dropped");
+        loggedNoFocalTest = true;
+      }
+      continue;
+    }
+    logProbe(config, probe, adjustment.detail);
+  }
+}
+
+function dropBurnersWithoutFocalTest(
+  specs: ForagerSpec[],
+  focalTestAvailable: boolean,
+): { specs: ForagerSpec[]; adjustments: AngleAdjustment[] } {
+  if (focalTestAvailable) {
+    return { specs, adjustments: [] };
+  }
+
+  const kept: ForagerSpec[] = [];
+  const adjustments: AngleAdjustment[] = [];
+  let droppedAny = false;
+
+  for (const spec of specs) {
+    if (spec.source === "burner") {
+      droppedAny = true;
+      adjustments.push({
+        kind: "dropped-burner",
+        angleId: spec.id,
+        detail: "no focal test — burner angles dropped",
+      });
+      continue;
+    }
+    kept.push(spec);
+  }
+
+  if (!droppedAny) {
+    return { specs, adjustments: [] };
+  }
+  return { specs: kept, adjustments };
+}
+
+function normalizePlannedAngles(
+  markdown: string,
+  config: GrillConfig,
+  probe: ProbeSessionState,
+): ForagerSpec[] {
+  const parsed = parseAngles(markdown);
+  const validated = validateAngles(parsed, angleLimits(config));
+  const withWeb = ensureWebAngle(validated.specs, probe.brief);
+  const focalAvailable = hasFocalTest(config);
+  const withoutBurners = dropBurnersWithoutFocalTest(withWeb.specs, focalAvailable);
+
+  const adjustments = [
+    ...validated.adjustments,
+    ...withWeb.adjustments,
+    ...withoutBurners.adjustments,
+  ];
+  logAngleAdjustments(config, probe, adjustments);
+
+  if (withoutBurners.specs.length === 0) {
+    throw new AnglesValidationError("(plan)", "no angles remain after validation");
+  }
+
+  return withoutBurners.specs;
+}
+
+function readAnglesMarkdown(config: GrillConfig, probeId: string): string {
+  const anglesPath = probePathFor(config, probeId, "ANGLES.md");
+  if (!existsSync(anglesPath)) {
+    throw new AnglesValidationError("(plan)", "ANGLES.md missing after chef run");
+  }
+  return readFileSync(anglesPath, "utf8");
+}
+
+function angleHasReport(config: GrillConfig, probeId: string, angleId: string): boolean {
+  return existsSync(probePathFor(config, probeId, `findings/${angleId}.md`));
+}
+
+function pendingForageSpecs(config: GrillConfig, probe: ProbeSessionState): ForagerSpec[] {
+  const angles = probe.angles ?? [];
+  return angles.filter((spec) => !angleHasReport(config, probe.probeId, spec.id));
+}
+
+function burnerSpecs(probe: ProbeSessionState): Array<ForagerSpec & { source: "burner" }> {
+  return (probe.angles ?? []).filter(
+    (spec): spec is ForagerSpec & { source: "burner" } => spec.source === "burner",
+  );
+}
+
+function setProbeFailureReason(probe: ProbeSessionState, reason: string): void {
+  (probe as ProbeSessionWithFailure).failureReason = reason;
+}
+
+function probeFailureReason(probe: ProbeSessionState): string | undefined {
+  return (probe as ProbeSessionWithFailure).failureReason;
+}
+
+function failProbe(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+  reason: string,
+): number {
+  probe.phase = "failed";
+  setProbeFailureReason(probe, reason);
+  saveProbe(config, probe);
+  logProbe(config, probe, `probe went cold — ${reason}`);
+  reconcileOrphanSandboxes(config, probe, ports.burnerSandbox);
+  return 1;
+}
+
+function destroyAllSandboxes(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+): void {
+  reconcileOrphanSandboxes(config, probe, ports.burnerSandbox);
+  const sandboxPaths = probe.sandboxPaths ?? {};
+  const probeDirectory = probeDir(config, probe.probeId);
+  const sourceCheckout = probe.sourceCheckoutPath;
+  for (const angleId of Object.keys(sandboxPaths)) {
+    removeSandboxWorktree(sourceCheckout, probeDirectory, probe.probeId, angleId, ports.burnerSandbox.git);
+    logProbe(config, probe, `burner ${angleId} — sandbox killed`);
+  }
+  probe.sandboxPaths = {};
+}
+
+function clearAngleProgress(probe: ProbeSessionState): void {
+  probe.angles = undefined;
+  probe.completedAngleIds = [];
+  probe.blockedAngleIds = [];
+  probe.burnerOutcomes = [];
+  probe.sandboxPaths = {};
+  probe.findingsPath = undefined;
+  setProbeFailureReason(probe, "");
+}
+
+function buildAnglesPlanningPrompt(config: GrillConfig, probe: ProbeSessionState): string {
+  const probeId = probe.probeId;
+  return buildAnglesPrompt({
+    anglesPath: probeHarnessRelativePath(config, probeId, "ANGLES.md"),
+    briefPath: probeHarnessRelativePath(config, probeId, "BRIEF.md"),
+    sourceCheckout: probe.sourceCheckoutPath,
+    focalTest: focalTestLabel(config),
+    regressionTests: regressionTestsLabel(config),
+    maxForagers: angleLimits(config).maxForagers,
+    maxBurners: angleLimits(config).maxBurners,
+    maxBurnerIterations: angleLimits(config).maxBurnerIterations,
+  });
+}
+
+function buildSynthesisPrompt(config: GrillConfig, probe: ProbeSessionState): string {
+  const probeId = probe.probeId;
+  return buildSynthesizePrompt({
+    findingsPath: probeHarnessRelativePath(config, probeId, "FINDINGS.md"),
+    briefPath: probeHarnessRelativePath(config, probeId, "BRIEF.md"),
+    anglesPath: probeHarnessRelativePath(config, probeId, "ANGLES.md"),
+    findingsDir: probeHarnessRelativePath(config, probeId, "findings"),
+    patchesDir: probeHarnessRelativePath(config, probeId, "patches"),
+    burnerVerdicts: formatBurnerVerdictsBlock(probe.burnerOutcomes ?? []),
+    blockedAngles: formatBlockedAnglesBlock(probe.blockedAngleIds ?? []),
+    probeId,
+  });
+}
+
+async function phasePlanAngles(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+): Promise<number | null> {
+  logProbe(config, probe, "chef is scouting angles");
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const prompt = buildAnglesPlanningPrompt(config, probe);
+    const chefResult = await runProbeWithTransportRetry(config, probe, "chef angles", () =>
+      ports.runChef(prompt),
+    );
+    if (chefResult.status === "exhausted") {
+      return failProbe(config, probe, ports, "transport retries exhausted during chef angles");
+    }
+
+    const chefOutput = chefResult.value;
+    const verdict = parseAnglesVerdict(chefOutput);
+    if (verdict === "BLOCKED") {
+      return failProbe(config, probe, ports, "chef blocked angle planning");
+    }
+
+    try {
+      const markdown = readAnglesMarkdown(config, probe.probeId);
+      const specs = normalizePlannedAngles(markdown, config, probe);
+      probe.angles = specs;
+      logProbe(config, probe, formatAnglePlanLog(specs));
+      probe.phase = "forage";
+      saveProbe(config, probe);
+      return null;
+    } catch (err) {
+      if (attempt === 1) {
+        const reason =
+          err instanceof AnglesValidationError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        return failProbe(config, probe, ports, reason);
+      }
+    }
+  }
+
+  return failProbe(config, probe, ports, "angle planning failed");
+}
+
+async function phaseForage(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+): Promise<number | null> {
+  reconcileOrphanSandboxes(config, probe, ports.burnerSandbox);
+
+  const pending = pendingForageSpecs(config, probe);
+  if (pending.length > 0) {
+    try {
+      await runForagerPool(config, probe, pending, ports.foragerPool);
+    } catch (err) {
+      if (err instanceof ProbeTransportExhaustedError) {
+        return failProbe(config, probe, ports, err.message);
+      }
+      throw err;
+    }
+    saveProbe(config, probe);
+  }
+
+  const angles = probe.angles ?? [];
+  const completed = new Set(probe.completedAngleIds ?? []);
+  const blocked = new Set(probe.blockedAngleIds ?? []);
+
+  if (angles.length > 0 && completed.size === 0 && blocked.size === angles.length) {
+    return failProbe(config, probe, ports, "every forager blocked");
+  }
+
+  probe.phase = burnerSpecs(probe).length > 0 ? "review-burners" : "synthesize";
+  saveProbe(config, probe);
+  return null;
+}
+
+function createTransportReviewPorts(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  runChef: (prompt: string) => Promise<string>,
+): BurnerReviewPorts {
+  return {
+    runChef: async (prompt) => {
+      const result = await runProbeWithTransportRetry(config, probe, "burner review", () =>
+        runChef(prompt),
+      );
+      if (result.status === "exhausted") {
+        throw new ProbeTransportExhaustedError("burner review");
+      }
+      return result.value;
+    },
+    logProbe: (cfg, session, message) => logProbe(cfg, session, message),
+  };
+}
+
+async function phaseReviewBurners(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+): Promise<number | null> {
+  try {
+    await reviewBurners(
+      config,
+      probe,
+      createTransportReviewPorts(config, probe, (prompt) => ports.runChef(prompt)),
+    );
+  } catch (err) {
+    if (err instanceof ProbeTransportExhaustedError) {
+      return failProbe(config, probe, ports, err.message);
+    }
+    throw err;
+  }
+
+  probe.phase = "synthesize";
+  saveProbe(config, probe);
+  return null;
+}
+
+async function phaseSynthesize(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ProbeLoopPorts,
+): Promise<number> {
+  logProbe(config, probe, "foragers back from the field — chef synthesizing");
+
+  const prompt = buildSynthesisPrompt(config, probe);
+  const chefResult = await runProbeWithTransportRetry(config, probe, "chef synthesize", () =>
+    ports.runChef(prompt),
+  );
+  if (chefResult.status === "exhausted") {
+    return failProbe(config, probe, ports, "transport retries exhausted during synthesis");
+  }
+
+  const verdict = parseProbeVerdict(chefResult.value);
+  if (verdict === "BLOCKED") {
+    return failProbe(config, probe, ports, "chef blocked synthesis");
+  }
+
+  const findingsDiskPath = probePathFor(config, probe.probeId, "FINDINGS.md");
+  const rawBody = existsSync(findingsDiskPath)
+    ? readFileSync(findingsDiskPath, "utf8")
+    : chefResult.value;
+  const writeResult = writeFindings(config, probe, rawBody);
+  const findingsPath = probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
+  probe.findingsPath = findingsPath;
+  probe.phase = "done";
+  saveProbe(config, probe);
+  reconcileOrphanSandboxes(config, probe, ports.burnerSandbox);
+  logProbe(config, probe, `recon complete — findings at ${findingsPath}`);
+  console.log(writeResult.path);
+  return 0;
+}
+
+function resolveResumePhase(
+  probe: ProbeSessionState,
+  options: GrillRunOptions,
+): ProbePhase | "exit-done" | "exit-failed" | "force-replan" {
+  if (options.force && probe.phase !== "done") {
+    return "force-replan";
+  }
+
+  switch (probe.phase) {
+    case "done":
+      return "exit-done";
+    case "failed":
+      return options.force ? "force-replan" : "exit-failed";
+    case "plan-angles":
+    case "forage":
+    case "review-burners":
+    case "synthesize":
+      return probe.phase;
+    default:
+      return probe.phase;
+  }
+}
+
+export function createDefaultProbeLoopPorts(
+  config: GrillConfig,
+  getProbe: () => ProbeSessionState,
+  hooks?: AgentRunHooks,
+): ProbeLoopPorts {
+  const provider = createAgentProvider(config);
+  const git = createProcessGitRunner();
+
+  const burnerSandbox: BurnerSandboxPorts = {
+    git,
+    async runForager(input) {
+      const probe = getProbe();
+      const foragerResult = await runProbeWithTransportRetry(
+        config,
+        probe,
+        `forager ${input.spec.id}`,
+        () =>
+          provider.runForager({
+            source: input.spec.source,
+            prompt: input.prompt,
+            cwd: input.cwd,
+            hooks,
+          }),
+      );
+      if (foragerResult.status === "exhausted") {
+        throw new ProbeTransportExhaustedError(`forager ${input.spec.id}`);
+      }
+      const diskPath = probePathFor(config, probe.probeId, `findings/${input.spec.id}.md`);
+      const reportBody = existsSync(diskPath) ? readFileSync(diskPath, "utf8") : "";
+      return { output: foragerResult.value, reportBody };
+    },
+    runArgvCommand,
+    logProbe: (cfg, probe, message) => logProbe(cfg, probe, message),
+  };
+
+  const foragerPool: ForagerPoolPorts = {
+    runForager: burnerSandbox.runForager,
+    async runBurner(input) {
+      return runBurner(input.config, input.probe, input.spec, burnerSandbox);
+    },
+    writeAngleReport: (cfg, probe, angleId, body) => writeAngleReport(cfg, probe, angleId, body),
+    logProbe: (cfg, probe, message) => logProbe(cfg, probe, message),
+  };
+
+  return {
+    runChef: (prompt) => provider.runChef(prompt, hooks),
+    foragerPool,
+    burnerSandbox,
+    acquireHarnessLock,
+  };
+}
+
+export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number> {
+  const config: GrillConfig = options;
+  let probe: ProbeSessionState | null = null;
+  let ports = options.probePorts;
+  const harnessLock = (ports ?? { acquireHarnessLock }).acquireHarnessLock(config);
+
+  try {
+    if (!ports) {
+      const agentHooks: AgentRunHooks = {
+        onUsage: (role, usage) => {
+          if (!usage || !probe) return;
+          probe.usage = accumulateSessionUsage(probe.usage, role, usage);
+          saveProbe(config, probe);
+        },
+      };
+      ports = createDefaultProbeLoopPorts(config, () => probe!, agentHooks);
+    }
+
+    const probeId = resolveProbeId(config, options.probeId);
+    if (options.resume) {
+      if (!probeId) {
+        throw new Error(
+          `No probe to resume (missing ${config.kitchenDir}/CURRENT_PROBE or session.json)`,
+        );
+      }
+      writeCurrentProbeId(config, probeId);
+      probe = loadProbeById(config, probeId);
+      if (!probe) {
+        throw new Error(`Probe not found: ${probeId}`);
+      }
+      logProbe(config, probe, `reheating probe ${probe.probeId} (phase=${probe.phase})`);
+    } else {
+      const brief = options.spec.trim();
+      if (!brief) {
+        throw new Error("Provide a brief string or use --resume");
+      }
+      const deleted = pruneProbes(config);
+      probe = initProbe(config, brief);
+      if (deleted.length > 0) {
+        logProbe(config, probe, `clearing stale tickets from the rail (${deleted.length} probes)`);
+      }
+      logProbe(config, probe, `opening recon — probe ${probe.probeId}`);
+    }
+
+    if (!probe.sourceCheckoutPath) {
+      probe.sourceCheckoutPath = resolve(config.cwd);
+      saveProbe(config, probe);
+    }
+
+    if (options.resume) {
+      const resumeAction = resolveResumePhase(probe, options);
+      if (resumeAction === "exit-done") {
+        const findingsPath =
+          probe.findingsPath ?? probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
+        console.log(findingsPath);
+        return 0;
+      }
+      if (resumeAction === "exit-failed") {
+        const reason = probeFailureReason(probe) ?? "probe failed";
+        console.log(reason);
+        return 1;
+      }
+      if (resumeAction === "force-replan") {
+        destroyAllSandboxes(config, probe, ports);
+        clearAngleProgress(probe);
+        probe.phase = "plan-angles";
+        saveProbe(config, probe);
+        logProbe(config, probe, "force restart — sandboxes torn down, replanning angles");
+      }
+    }
+
+    if (options.dryRun) {
+      const exitCode = await phasePlanAngles(config, probe, ports);
+      if (exitCode !== null) {
+        return exitCode;
+      }
+      const anglesPath = probeHarnessRelativePath(config, probe.probeId, "ANGLES.md");
+      console.log(anglesPath);
+      return 0;
+    }
+
+    while (probe.phase !== "done" && probe.phase !== "failed") {
+      let exitCode: number | null = null;
+
+      switch (probe.phase) {
+        case "plan-angles":
+          exitCode = await phasePlanAngles(config, probe, ports);
+          break;
+        case "forage":
+          exitCode = await phaseForage(config, probe, ports);
+          break;
+        case "review-burners":
+          exitCode = await phaseReviewBurners(config, probe, ports);
+          break;
+        case "synthesize":
+          return await phaseSynthesize(config, probe, ports);
+        default:
+          return failProbe(config, probe, ports, `unknown probe phase ${probe.phase}`);
+      }
+
+      if (exitCode !== null) {
+        return exitCode;
+      }
+    }
+
+    if (probe.phase === "done") {
+      const findingsPath =
+        probe.findingsPath ?? probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
+      console.log(findingsPath);
+      return 0;
+    }
+
+    return 1;
+  } finally {
+    harnessLock.release();
+  }
+}

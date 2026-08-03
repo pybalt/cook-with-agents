@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { GrillConfig, SessionState } from "../types/types.js";
+import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
 import { runIntegrateCommand } from "../cli/integrate-cli.js";
 import { runWaitCommand } from "../cli/wait-cli.js";
 import {
@@ -94,27 +95,297 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     writeCurrentSessionId(config, DISH_ID);
 
-    const pending = runWaitCommand({ ...config, command: "wait", resume: false, force: false, dryRun: false, spec: "", dishId: DISH_ID });
-    const pendingTimer = setTimeout(() => {
-      const doneSession: SessionState = {
-        sessionId: DISH_ID,
-        spec: "spec",
-        phase: "done",
-        iteration: 1,
-        sliceIndex: 1,
-        fixAttempts: 0,
-        parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
-        lastVerdict: "DONE",
-        startedAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-      };
-      finalizeDishTerminalState(config, doneSession);
-    }, 80);
-    const waitExit = await pending;
-    clearTimeout(pendingTimer);
+    const settledDoneSession: SessionState = {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
+      lastVerdict: "DONE",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    finalizeDishTerminalState(config, settledDoneSession);
+    let settledRunnerCalls = 0;
+    const waitExit = await runWaitCommand(
+      { ...config, command: "wait", resume: false, force: false, dryRun: false, spec: "", dishId: DISH_ID },
+      async () => {
+        settledRunnerCalls += 1;
+        return 0;
+      },
+    );
     assert(waitExit === 0, "wait should exit 0 on done");
+    assert(settledRunnerCalls === 0, "settled wait should not invoke resume runner");
     const summary = readServiceSummary(config, DISH_ID);
     assert(summary !== null && summary.includes("Phase: done"), "wait should print settled summary");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let fatalExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+      },
+      async () => {
+        throw new ProviderFatalError("auth revoked");
+      },
+    );
+    assert(fatalExit === 1, "provider-fatal resume should exit 1");
+
+    let transportCalls = 0;
+    const circuitExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        transportCalls += 1;
+        throw new RecoverableSessionError("transport stall");
+      },
+    );
+    assert(circuitExit === 1, "transport without progress should circuit-break");
+    assert(transportCalls >= 2, "transport retries should run before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let progressCalls = 0;
+    const progressExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 1,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        progressCalls += 1;
+        if (progressCalls === 1) {
+          writeSession(config, {
+            sessionId: DISH_ID,
+            spec: "spec",
+            phase: "implement",
+            iteration: 1,
+            sliceIndex: 1,
+            fixAttempts: 0,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:01.000Z",
+          });
+          throw new RecoverableSessionError("transport stall");
+        }
+        finalizeDishTerminalState(config, settledDoneSession);
+        return 0;
+      },
+    );
+    assert(progressExit === 0, "progress reset should allow wait to settle");
+    assert(progressCalls >= 2, "progress reset should retry after fingerprint advance");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let recoveryCauseCalls = 0;
+    const recoveryCauseExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        recoveryCauseCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:00:0${recoveryCauseCalls}.000Z`,
+          recovery: {
+            intent: "continue-rank",
+            cause: "transport",
+            attempts: recoveryCauseCalls,
+            madeProgress: false,
+          },
+        });
+        return 0;
+      },
+    );
+    assert(recoveryCauseExit === 1, "recovery transport cause without tuple advance should circuit-break");
+    assert(recoveryCauseCalls >= 2, "recovery transport cause should retry before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let updatedAtCalls = 0;
+    const updatedAtExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        updatedAtCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:00:0${updatedAtCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(updatedAtExit === 1, "updatedAt-only bumps should count toward circuit-break");
+    assert(updatedAtCalls >= 2, "updatedAt-only bumps should retry before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let spinCalls = 0;
+    const spinExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 50,
+        maxSupervisorRestartsWithoutPlanProgress: 3,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        spinCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1 + spinCalls,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:01:0${spinCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(spinExit === 1, "iterating without plan progress should circuit-break");
+    assert(spinCalls >= 3, "plan-progress breaker should allow retries before tripping");
+    assert(spinCalls <= 6, "plan-progress breaker must not spin past its budget");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let advanceCalls = 0;
+    const advanceExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 50,
+        maxSupervisorRestartsWithoutPlanProgress: 3,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        advanceCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: advanceCalls >= 5 ? "done" : "implement",
+          iteration: 1 + advanceCalls,
+          sliceIndex: advanceCalls,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:02:0${advanceCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(advanceExit === 0, "advancing sliceIndex must not trip the plan-progress breaker");
+    assert(advanceCalls === 5, "dish advancing through plan steps should run to completion");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -165,7 +436,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     runGitOrThrow(git, parent.path, ["add", "feature.txt"]);
     runGitOrThrow(git, parent.path, ["commit", "-m", "parent feature"]);
 
-    const doneSession: SessionState = {
+    const integrateDoneSession: SessionState = {
       sessionId: DISH_ID,
       spec: "spec",
       phase: "done",
@@ -177,9 +448,9 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       startedAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
-    writeSession(integrateConfig, doneSession);
+    writeSession(integrateConfig, integrateDoneSession);
 
-    const clean = integrateParentIntoSourceCheckout(doneSession, git);
+    const clean = integrateParentIntoSourceCheckout(integrateDoneSession, git);
     assert(clean.status === "success", "clean integrate should succeed");
     assert(
       existsSync(join(sourceCheckout, "feature.txt")),

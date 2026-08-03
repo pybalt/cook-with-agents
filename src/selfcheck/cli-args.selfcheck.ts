@@ -369,6 +369,10 @@ function runCliArgsSelfcheck(): void {
   assert(dryRun.dryRun, "--dry-run should set dryRun flag");
   assert(dryRun.spec === "ignored spec", "--dry-run should not consume spec as flag");
 
+  const takeoverStale = parseArgs(["--takeover-stale", "spec"]);
+  assert(takeoverStale.takeoverStale, "--takeover-stale should set takeoverStale flag");
+  assert(takeoverStale.spec === "spec", "--takeover-stale should not consume spec as flag");
+
   const iso = "2026-07-22T22:00:00.000Z";
   assert(
     formatLogLine("chef is writing the recipe", iso) ===

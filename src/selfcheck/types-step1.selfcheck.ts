@@ -24,8 +24,13 @@ function runTypesStep1Selfcheck(): void {
   assertContains(typesSource, "parentWorktreePath?: string", "types.ts SessionState parentWorktreePath");
   assertContains(typesSource, "childWorktreePaths?: Record<string, string>", "types.ts SessionState childWorktreePaths");
   assertContains(typesSource, "cookedRankStepIds?: string[]", "types.ts SessionState cookedRankStepIds");
+  assertContains(typesSource, "reconciledRankStepIds?: string[]", "types.ts SessionState reconciledRankStepIds");
   assertContains(typesSource, "mergedRankStepIds?: string[]", "types.ts SessionState mergedRankStepIds");
   assertContains(typesSource, "executorAgentIds?: Record<string, string>", "types.ts SessionState executorAgentIds");
+  assert(
+    !typesSource.includes("executorAgentId?: string"),
+    "types.ts SessionState must not include legacy executorAgentId",
+  );
   assertContains(typesSource, "currentRankId?: string", "types.ts SessionState currentRankId");
   assertContains(typesSource, "mergeAuditNotes?: string", "types.ts SessionState mergeAuditNotes");
   assertContains(typesSource, "recoveryNotes?: string", "types.ts SessionState recoveryNotes");
@@ -34,6 +39,13 @@ function runTypesStep1Selfcheck(): void {
   assertContains(typesSource, '"wait"', "types.ts GrillCommand wait");
   assertContains(typesSource, '"integrate"', "types.ts GrillCommand integrate");
   assertContains(typesSource, "dishId?: string", "types.ts GrillRunOptions dishId");
+  assertContains(typesSource, "takeoverStale?: boolean", "types.ts GrillRunOptions takeoverStale");
+
+  assertContains(typesSource, "maxSupervisorRestartsWithoutProgress?: number", "types.ts supervisor restarts");
+  assertContains(typesSource, "supervisorBackoffMaxMs?: number", "types.ts supervisor backoff");
+  assertContains(typesSource, "platingCheckpoint?: PlatingCheckpoint", "types.ts SessionState platingCheckpoint");
+  assertContains(typesSource, "currentStepScopeHash?: string", "types.ts SessionState currentStepScopeHash");
+  assertContains(typesSource, "interface PlatingCheckpoint", "types.ts PlatingCheckpoint interface");
 
   const configSource = readRepoFile("src/config/config.ts");
   assertContains(configSource, "function parseMaxParallelSteps", "config.ts parseMaxParallelSteps");
@@ -41,7 +53,15 @@ function runTypesStep1Selfcheck(): void {
   assertContains(configSource, "maxParallelSteps?: number", "config.ts file config key");
   assertContains(configSource, 'arg === "wait"', "config.ts wait command parse");
   assertContains(configSource, 'arg === "integrate"', "config.ts integrate command parse");
-  assertContains(configSource, "cook wait [dishId]", "config.ts help wait");
+  assertContains(configSource, "maxSupervisorRestartsWithoutProgress", "config.ts supervisor restarts");
+  assertContains(configSource, "supervisorBackoffMaxMs", "config.ts supervisor backoff");
+  assertContains(configSource, 'case "--takeover-stale"', "config.ts CLI takeover-stale flag");
+  assertContains(configSource, "takeoverStale", "config.ts takeoverStale wiring");
+  assertContains(configSource, "transport backoff and a progress circuit breaker", "config.ts wait help");
+  assert(
+    !configSource.includes("cook wait [dishId] Block until a dish settles, then print its Service summary"),
+    "config.ts wait help must not claim unimplemented",
+  );
   assertContains(configSource, "cook integrate [dishId]", "config.ts help integrate");
 
   const cliSource = readRepoFile("src/cli.ts");
@@ -51,7 +71,9 @@ function runTypesStep1Selfcheck(): void {
   assert(!cliSource.includes("cook integrate is not implemented yet"), "cli.ts must not stub integrate");
 
   const exampleConfig = readRepoFile("cook.config.example.json");
-  assertContains(exampleConfig, '"maxParallelSteps"', "cook.config.example.json maxParallelSteps key");
+  assertContains(exampleConfig, '"maxSupervisorRestartsWithoutProgress"', "cook.config.example.json supervisor restarts key");
+  assertContains(exampleConfig, '"supervisorBackoffMaxMs"', "cook.config.example.json supervisor backoff key");
+  assertContains(exampleConfig, "maxSupervisorRestartsWithoutProgress (default 5)", "cook.config.example.json supervisor restarts docs");
   assertContains(exampleConfig, "maxParallelSteps (default 4)", "cook.config.example.json maxParallelSteps docs");
 
   const stateSelfcheck = readRepoFile("src/selfcheck/state.selfcheck.ts");
@@ -64,7 +86,11 @@ function runTypesStep1Selfcheck(): void {
   assertContains(cliArgsSelfcheck, '"integrate"', "cli-args.selfcheck integrate");
 
   const helpSelfcheck = readRepoFile("src/selfcheck/help.selfcheck.ts");
-  assertContains(helpSelfcheck, "cook wait [dishId]", "help.selfcheck wait");
+  assertContains(helpSelfcheck, "maxSupervisorRestartsWithoutProgress", "help.selfcheck supervisor restarts");
+  assertContains(helpSelfcheck, "supervisorBackoffMaxMs", "help.selfcheck supervisor backoff");
+  assertContains(helpSelfcheck, "idempotency", "help.selfcheck plating idempotency");
+  assertContains(helpSelfcheck, "checkpoint write", "help.selfcheck plating checkpoint");
+  assertContains(helpSelfcheck, "wait help must not claim unimplemented", "help.selfcheck wait implemented");
   assertContains(helpSelfcheck, "--max-parallel-steps", "help.selfcheck max-parallel-steps");
 }
 

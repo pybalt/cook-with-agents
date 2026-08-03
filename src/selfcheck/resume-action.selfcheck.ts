@@ -1,7 +1,9 @@
 import {
   formatResumeFailureMessage,
+  loopEntryFromRecoveryIntent,
   resolveResumeAction,
 } from "../loop/resume-action.js";
+import type { RecoveryIntent } from "../types/types.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -37,10 +39,28 @@ function runResumeActionSelfcheck(): void {
     );
   }
 
-  const fixWithoutChild = resolveResumeAction({ phase: "fix", force: false, failureMessage });
+  const fixWithoutChild = resolveResumeAction({
+    phase: "fix",
+    force: false,
+    failureMessage,
+    parentWorktreePath: "/tmp/trees/parent",
+    currentRankStepIds: ["alpha", "beta"],
+  });
   assert(
-    fixWithoutChild.type === "run" && fixWithoutChild.entry === "test-cycle",
-    "fix without active child should run test-cycle",
+    fixWithoutChild.type === "run" && fixWithoutChild.entry === "fix-on-parent",
+    "fix without active child should run fix-on-parent",
+  );
+
+  const forceOnFix = resolveResumeAction({
+    phase: "fix",
+    force: true,
+    failureMessage,
+    currentRankId: "alpha",
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    forceOnFix.type === "run" && forceOnFix.entry === "new-slice",
+    "force on fix should abandon fix-on-child and new-slice",
   );
 
   const fixOnChild = resolveResumeAction({
@@ -73,7 +93,79 @@ function runResumeActionSelfcheck(): void {
   const recovery = resolveResumeAction({ phase: "recovery", force: false, failureMessage });
   assert(
     recovery.type === "run" && recovery.entry === "new-slice",
-    "recovery should resume into replan without --force",
+    "recovery without intent should legacy-fallback to replan",
+  );
+
+  const recoveryMidRank = resolveResumeAction({
+    phase: "recovery",
+    force: false,
+    failureMessage,
+    currentRankStepIds: ["alpha"],
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    recoveryMidRank.type === "run" && recoveryMidRank.entry === "continue-rank",
+    "recovery legacy fallback with active rank children should continue-rank",
+  );
+
+  const recoveryFixOnParent = resolveResumeAction({
+    phase: "recovery",
+    force: false,
+    failureMessage,
+    lastVerdict: "FAIL",
+    parentWorktreePath: "/tmp/trees/parent",
+  });
+  assert(
+    recoveryFixOnParent.type === "run" && recoveryFixOnParent.entry === "fix-on-parent",
+    "recovery legacy fallback with FAIL and parent should fix-on-parent",
+  );
+
+  const intentCases: Array<{ intent: RecoveryIntent; entry: string }> = [
+    { intent: "continue-rank", entry: "continue-rank" },
+    { intent: "retry-child-audit", entry: "continue-rank" },
+    { intent: "retry-parent-audit", entry: "continue-rank" },
+    { intent: "fix-on-parent", entry: "fix-on-parent" },
+    { intent: "retry-plating", entry: "test-cycle" },
+    { intent: "replan", entry: "new-slice" },
+  ];
+  for (const { intent, entry } of intentCases) {
+    assert(
+      loopEntryFromRecoveryIntent(intent) === entry,
+      `loopEntryFromRecoveryIntent(${intent}) should be ${entry}`,
+    );
+    const action = resolveResumeAction({
+      phase: "recovery",
+      force: false,
+      failureMessage,
+      recovery: {
+        intent,
+        cause: "transport",
+        attempts: 0,
+        madeProgress: false,
+      },
+    });
+    assert(
+      action.type === "run" && action.entry === entry,
+      `recovery with intent ${intent} should run ${entry}`,
+    );
+  }
+
+  const intentOverridesLegacy = resolveResumeAction({
+    phase: "recovery",
+    force: false,
+    failureMessage,
+    lastVerdict: "FAIL",
+    parentWorktreePath: "/tmp/trees/parent",
+    recovery: {
+      intent: "replan",
+      cause: "transport",
+      attempts: 0,
+      madeProgress: false,
+    },
+  });
+  assert(
+    intentOverridesLegacy.type === "run" && intentOverridesLegacy.entry === "new-slice",
+    "recovery intent should override legacy fix-on-parent inference",
   );
 
   const midRank = resolveResumeAction({

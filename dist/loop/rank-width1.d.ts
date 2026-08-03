@@ -1,0 +1,16 @@
+import type { PlanStep } from "../dag/index.js";
+import type { GrillConfig, SessionState } from "../types/types.js";
+import type { CookPort } from "./loop-ports.js";
+import { runParallelContinueRank, type ChildMergeOutcome, type ParallelCookOutcome, type RankParallelDeps } from "./rank-parallel.js";
+export declare const WIDTH1_PARALLEL_LIMIT = 1;
+export type { MergeAuditPorts, RankParallelDeps, RankParallelDeps as RankWidth1Deps, WorktreeLifecyclePorts, ParallelCookOutcome as Width1CookOutcome, ChildMergeOutcome as Width1MergeOutcome, } from "./rank-parallel.js";
+export { defaultMergeAuditPorts, defaultWorktreeLifecyclePorts } from "./rank-parallel.js";
+export { buildWorktreeContext, configWithCwd, listCompletedStepIds, openDishParentWorktree, } from "./rank-parallel.js";
+export declare function selectWidth1ReadyStep(planMarkdown: string, completedIds?: readonly string[]): PlanStep | null;
+export declare function ensureWidth1ChildWorktree(sourceCheckout: string, harnessConfig: GrillConfig, session: SessionState, stepId: string, deps?: RankParallelDeps): Promise<import("../kitchen/worktrees/types.js").ChildWorktreeRef>;
+export declare function runWidth1MergeChain(sourceCheckout: string, harnessConfig: GrillConfig, session: SessionState, stepId: string, deps?: RankParallelDeps): Promise<ChildMergeOutcome>;
+export declare function runWidth1ImplementRank(sourceCheckout: string, harnessConfig: GrillConfig, session: SessionState, createCook: (cwd: string, stepId: string) => CookPort, promptForStep: (stepId: string) => string, deps?: RankParallelDeps): Promise<ParallelCookOutcome>;
+export declare function runWidth1FixRank(sourceCheckout: string, harnessConfig: GrillConfig, session: SessionState, createCook: (cwd: string, stepId: string) => CookPort, fixPrompt: string, deps?: RankParallelDeps): Promise<ParallelCookOutcome>;
+export declare function clearWidth1RankStep(session: SessionState): void;
+export declare function selectWidth1ReadyWave(planMarkdown: string, completedIds?: readonly string[]): PlanStep[];
+export { runParallelContinueRank };

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RecoverableSessionError } from "../agents/errors.js";
+import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
+import { classifyFailure } from "../agents/failure-taxonomy.js";
 import { initSession, loadSession } from "../kitchen/state.js";
 import {
   escalateTransportExhaustion,
@@ -78,6 +79,24 @@ async function runTransportRetrySelfcheck(): Promise<void> {
       fatalThrown = true;
     }
     assert(fatalThrown, "non-recoverable errors should propagate");
+
+    let providerFatalThrown = false;
+    try {
+      await runWithTransportRetry(config, session, "mock provider fatal", async () => {
+        throw new ProviderFatalError("auth revoked");
+      });
+    } catch (err) {
+      providerFatalThrown = err instanceof ProviderFatalError;
+    }
+    assert(providerFatalThrown, "ProviderFatalError should propagate from runWithTransportRetry");
+    assert(
+      classifyFailure(new ProviderFatalError("auth revoked")) === "provider-fatal",
+      "ProviderFatalError must not classify as transport",
+    );
+    assert(
+      classifyFailure(new RecoverableSessionError("stall")) === "transport",
+      "RecoverableSessionError should still classify as transport",
+    );
 
     escalateTransportExhaustion(config, session, "mock phase");
     assert(session.phase === "recovery", "exhaustion should move dish to recovery");

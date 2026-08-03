@@ -5,8 +5,8 @@ description: >-
   worktrees, chef/cook/taster agents, merge audits, recovery-by-replan, and Course plating).
   Shipped provider is cursor (Cursor SDK). Use when the user wants to cook a spec, launch a
   chef/cook session, resume or force-restart a dish, dry-run a plan, wait for completion,
-  integrate a finished dish, monitor transport recovery, configure plating courses, or debug
-  kitchen.lock / session / worktree issues.
+  integrate a finished dish, investigate a question with foragers and burners, monitor transport
+  recovery, configure plating courses, or debug kitchen.lock / session / worktree issues.
 ---
 
 # Cook with Agents
@@ -25,7 +25,15 @@ for each rank (up to maxParallelSteps):
 DONE → SUMMARY.md; integrate is explicit (cook integrate)
 ```
 
-Session artifacts live under the **source checkout** kitchen: `.kitchen/dishes/<id>/` with `SPEC.md`, `PLAN.md`, `REVIEW.md`, `session.json`, `run.log`, `SUMMARY.md`, and `trees/parent` + `trees/step-<id>`.
+**Probes** (`cook investigate`) are a separate, read-only flow. A chef partitions a brief into angles; parallel **foragers** investigate them (`codebase`, `web`, or disposable-sandbox `burner`); the chef synthesizes `FINDINGS.md`. Probes never write to the source checkout — burners patch only ephemeral sandboxes that are destroyed on settlement. Patches under `patches/<angle-id>.diff` are **spikes only — do not apply verbatim**; a later `cook` run must re-derive changes from the verdict.
+
+```
+investigate  →  grill (skill)  →  cook
+   probe                            dish
+FINDINGS.md                      SUMMARY.md
+```
+
+Session artifacts live under the **source checkout** kitchen: `.kitchen/dishes/<id>/` with `SPEC.md`, `PLAN.md`, `REVIEW.md`, `session.json`, `run.log`, `SUMMARY.md`, and `trees/parent` + `trees/step-<id>`. Probes live under `.kitchen/probes/<id>/` with `BRIEF.md`, `ANGLES.md`, `findings/`, `patches/`, `FINDINGS.md`, `session.json`, `run.log`, and ephemeral `sandboxes/`.
 
 Cooking never runs in the user's original checkout — only in Dish worktrees under that kitchen.
 
@@ -40,7 +48,7 @@ Cooking never runs in the user's original checkout — only in Dish worktrees un
 ## Prerequisites
 
 - Built CLI: `npm run build` → `dist/cli.js` (dev alternative: `npm run cook --`)
-- `CURSOR_API_KEY` in environment — required for agent runs with the default `cursor` provider (including `--dry-run`); **not** needed for `dishes` / `status` / `wait` / `integrate` / `--help`
+- `CURSOR_API_KEY` in environment — required for agent runs with the default `cursor` provider (including `--dry-run` and `cook investigate`); **not** needed for `dishes` / `probes` / `status` / `wait` / `integrate` / `--help`
 - **Source checkout** via `--cwd` (defaults to process cwd) — the harness records this path and creates the parent worktree under that repo's `.kitchen/dishes/<id>/trees/`
 
 ## Choosing a mode
@@ -51,10 +59,15 @@ Cooking never runs in the user's original checkout — only in Dish worktrees un
 | Scope or plan only, no code changes | `cook "<spec>" --dry-run --cwd <repo>` |
 | Architecture review, no implementation | `--dry-run` + spec telling chef to write the review into PLAN.md |
 | Continue after crash / interruption | `cook --resume [dishId] --cwd <repo>` |
-| Failed dish, retry the failed step | `cook --resume --force --cwd <repo>` |
+| Failed dish, or stale rank children to wipe | `cook --resume --force --cwd <repo>` |
 | Block until DONE or hard-stop, print summary | `cook wait [dishId] --cwd <repo>` |
 | Merge finished parent into source checkout | `cook integrate [dishId] --cwd <repo>` |
 | Inspect state | `cook dishes` / `cook status --cwd <repo>` |
+| Investigate a question read-only | `cook investigate "<brief>" --cwd <repo>` |
+| Investigate from a file (cmd-friendly) | `cook investigate --brief-file <path> --cwd <repo>` |
+| Resume an interrupted probe | `cook investigate --resume [probeId] --cwd <repo>` |
+| List probes | `cook probes --cwd <repo>` |
+| Inspect current probe | `cook status --probe --cwd <repo>` |
 
 There is no `--review-only` flag. Review-without-implement = `--dry-run` with a review-framed spec (the chef writes PLAN.md only; cook never runs).
 
@@ -85,11 +98,41 @@ Multi-course plating (repeatable `--test`, order preserved, fail-fast):
 node dist/cli.js "Spec" --cwd . --test npm run typecheck --test npm test
 ```
 
+## Probes (`cook investigate`)
+
+Read-only investigation flow — separate from dishes. The chef partitions a brief into **angles**; parallel **foragers** explore them; the chef synthesizes `FINDINGS.md` for a downstream agent.
+
+| Forager source | What it does |
+|----------------|--------------|
+| `codebase` | Reads the source checkout (read-only) |
+| `web` | Uses provider web search |
+| `burner` | Patches a disposable sandbox worktree to test a hypothesis |
+
+Every probe includes at least one `web` angle. If the chef omits one, the harness injects `web-context` automatically.
+
+Burner angles require a focal test (`--test`). The harness records baseline and experiment exit codes, captures `patches/<angle-id>.diff`, then destroys the sandbox. **Patches are spikes only — do not apply verbatim.** A later `cook` run must re-derive changes from the verdict.
+
+Probes never write to the source checkout.
+
+```cmd
+node dist/cli.js investigate "Why does rank scheduling stall?" --cwd path\to\target-repo
+node dist/cli.js investigate --brief-file QUESTION.md --cwd path\to\target-repo --test npm run typecheck
+node dist/cli.js investigate --resume --cwd path\to\target-repo
+node dist/cli.js probes --cwd path\to\target-repo
+node dist/cli.js status --probe --cwd path\to\target-repo
+```
+
+Typical handoff: `investigate` → grill skill expands `FINDINGS.md` into a spec → `cook` implements it.
+
 ## Parent and child worktrees
 
 When a Dish opens, the harness creates a **parent worktree** from `--cwd` under `.kitchen/dishes/<id>/trees/parent`. Each Step in a rank cooks in its own **child worktree** (e.g. `trees/step-<id>`, branch `dish/<id>/step-<id>`), merges into the parent after chef **merge audit**, then the child is deleted.
 
 The harness merges the **committed tip of the child branch** — dirty or untracked files in a child never land. Cook prompts instruct committing (`git add -A` + `git commit`) before finishing; a child with uncommitted work is the most common cause of a merge-audit FIX loop.
+
+Children of a rank all branch from the same parent tip but merge **serially**, so every child after the first sees a stale baseline. Before each child merge audit the harness **auto-rebases the child onto the current parent tip** (committing dirty child work first). A rebase conflict aborts the rebase and routes the step to fix-on-child with the worktree retained — the chef never audits a stale diff, and the conflict reason is handed to the cook as that step's fix feedback.
+
+Merge audit feedback is scoped per step (`child:<id>`, `parent:<id>`, `rebase:<id>`) and reset at the start of every rank wave, so a cook fixing one step never reads a sibling's or a previous wave's audit.
 
 Parallel Steps in the same rank run up to `maxParallelSteps` (default **4**, config + CLI). The scheduler computes ready ranks directly from the `PLAN.md` checklist (`(id: …)` + `depends_on: […]`, done state `[x]`) — no separate section is parsed for scheduling.
 
@@ -112,14 +155,27 @@ Parallel Steps in the same rank run up to `maxParallelSteps` (default **4**, con
 | `merge audit (child)` / `merge audit (parent)` | Chef auditing before/after rank merge |
 | `chef says: send it — next course` | Review PASS, advancing |
 | `sent back to the line — cook is fixing the plate` | Review FAIL, fix cycle |
+| `fixing review issues on parent worktree` | Review fix running on the parent branch (fix-on-parent) |
+| `rebased step <id> onto parent before merge audit` | Child was stale after a sibling merged; auto-rebased |
+| `force teardown removed rank children: …` | `--resume --force` wiped rank child worktrees |
 | `recovery — dish stays alive` | Ordinary failure; chef will replan |
 | `transport stall — retrying` | Recoverable provider error; bounded retries |
 | `grease fire on the line — cook yelled BLOCKED` | Cook blocked (may hard-stop per policy) |
 | `service complete — kitchen closed` | DONE, `SUMMARY.md` written, exit 0 |
 | `86'd this dish — kitchen stopped` | Hard-stop (safety cap or unrecoverable BLOCKED) |
 | `service summary written to …` | `SUMMARY.md` path on terminal state |
+| `opening recon — probe <id>` | Probe session started |
+| `chef is scouting angles` | Chef writing `ANGLES.md` |
+| `injected mandatory web angle — chef omitted one` | Harness added `web-context` (every probe needs a web angle) |
+| `forager <id> [codebase\|web] heading out` | Forager dispatched for an angle |
+| `burner <id> — baseline exit=<n>` | Harness recorded focal test baseline in sandbox |
+| `burner <id> — chef says <verdict>` | Chef issued final burner verdict |
+| `foragers back from the field — chef synthesizing` | All foragers done; synthesis starting |
+| `recon complete — findings at …` | Probe DONE; `FINDINGS.md` path |
+| `burner <id> — sandbox killed` | Ephemeral sandbox worktree destroyed |
+| `probe went cold — …` | Probe failed; sandboxes torn down |
 
-Live state: `cook status --cwd <repo>` (phase, rank, parent path, summary path, recovery notes) or tail `.kitchen/dishes/<id>/run.log`.
+Live state: `cook status --cwd <repo>` (phase, rank, parent path, summary path, recovery notes) or `cook status --probe` for the current probe, or tail `.kitchen/dishes/<id>/run.log` / `.kitchen/probes/<id>/run.log`.
 
 ## Models
 
@@ -142,7 +198,9 @@ Plating runs **only on the parent worktree** after the rank's merges and parent 
 
 Optional in source checkout (`--cwd`): `cook.config.json` or `.cook.config.json`.
 
-- Keys: `provider`, `chef`, `cook`, `taster`, `kitchenDir`, `testCommand`, `testCommands`, `platingCourses`, `maxIterations`, `maxFixAttemptsPerSlice`, `maxParallelSteps` (default **4**), `maxTransportRetries` (default **3**), `persistExecutorSession`, `sessionTtlDays`, `maxSessions`
+- Dish keys: `provider`, `chef`, `cook`, `taster`, `kitchenDir`, `testCommand`, `testCommands`, `platingCourses`, `maxIterations`, `maxFixAttemptsPerSlice`, `maxParallelSteps` (default **4**), `maxTransportRetries` (default **3**), `persistExecutorSession`, `sessionTtlDays`, `maxSessions`
+- Probe keys: `forager`, `maxParallelForagers` (default **4**), `maxBurners` (default **2**), `maxBurnerIterations` (default **5**)
+- Supervisor keys (`wait` / `integrate`): `maxSupervisorRestartsWithoutProgress` (default **5**, `0` disables restarts), `maxSupervisorRestartsWithoutPlanProgress` (default **10**), `supervisorBackoffMaxMs` (default unset — backoff grows unbounded)
 - Never store API keys in config — see `cook.config.example.json`
 
 ## Prompt / plan contract
@@ -162,13 +220,24 @@ Optional in source checkout (`--cwd`): `cook.config.json` or `.cook.config.json`
 - Merge audit: last line `MERGE: PASS` | `MERGE: FIX` | `MERGE: ROLLBACK_RANK`
 - Cook blocked: summary starts with `BLOCKED:`
 
+### Fix modes
+
+Two different failures produce two different fixes — do not confuse them:
+
+| Trigger | Where the cook runs | Mechanism |
+|---------|--------------------|-----------|
+| Merge audit `MERGE: FIX` on a child, before the rank finishes merging | The failing **child worktree**, retained | `cook-merge-audit-fix.txt`; the child is re-audited, rebased, and merged |
+| Review `VERDICT: FAIL` after plating | The **parent worktree** | `cook-fix.txt`; the cook commits directly on the parent branch and the dish re-plates — no child is re-spawned |
+
+Review FAIL happens only after the whole rank merged and its children were deleted, so there is nothing to fix on a child. `--resume` distinguishes them: a retained child for `currentRankId` resumes `fix-on-child`, otherwise the dish resumes `fix-on-parent`.
+
 ### Recovery
 
 Ordinary cook/merge/plate failures → recovery (Dish alive, chef replans, default keep audited merges). Transport failures (`ECONNRESET`, timeouts, etc.) → bounded `maxTransportRetries` with backoff, then recovery — never silent stall.
 
 Prompts enforce the house design standard: SOLID/GRASP/DRY, abstractions at function/class/file/module level, production-grade fault-tolerant design, self-explanatory code without comments — the chef FAILs reviews on violations.
 
-Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `chef-merge-audit-child.txt`, `chef-merge-audit-parent.txt`, `cook-implement.txt`, `cook-fix.txt`, `taster-course.txt` — contract-checked by `src/selfcheck/prompts-plating.selfcheck.ts`.
+Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `chef-merge-audit-child.txt`, `chef-merge-audit-parent.txt`, `cook-implement.txt`, `cook-fix.txt`, `cook-merge-audit-fix.txt`, `taster-course.txt` — contract-checked by `src/selfcheck/prompts-plating.selfcheck.ts`.
 
 ## Handoff: wait and integrate
 
@@ -178,14 +247,36 @@ Templates: `prompts/chef-plan.txt`, `chef-review.txt`, `chef-merge-audit-child.t
 
 ## Resume phases
 
+### Dish
+
 | Saved phase | `--resume` behavior |
 |-------------|---------------------|
 | plan / implement / rank | restore rank/worktree state, continue current Step(s) |
-| merge-audit / test / review / fix / recovery | continue from saved phase without re-implementing completed work |
+| merge-audit / test / review / recovery | continue from saved phase without re-implementing completed work |
+| fix | retained child for `currentRankId` → `fix-on-child`; otherwise → `fix-on-parent` (review fix on the parent branch) |
 | done | print completion + summary path, exit 0 |
 | failed | print reason, exit non-zero unless `--force` |
 
-Interrupted dishes (dead lock-holder PID, transport exhaustion) reclaim stale `kitchen.lock` and resume without `--force` when safe.
+`--force` from any resumable phase tears down **every** rank child worktree (session-tracked and reconciled from `trees/step-*` on disk), clears rank tracking, and replans from the PLAN checklist. Audited merges already in the parent are kept.
+
+### Probe
+
+| Saved phase | `--resume` behavior |
+|-------------|---------------------|
+| plan-angles | replan angles from `BRIEF.md` |
+| forage | re-run only angles with no report |
+| review-burners | re-review burners without a final verdict |
+| synthesize | re-synthesize from existing reports; no forager runs |
+| done | print findings path, exit 0 |
+| failed | print reason, exit non-zero unless `--force` |
+
+`cook investigate --resume --force` destroys every sandbox on disk or in session state, clears angle progress, and replans from `BRIEF.md`.
+
+Interrupted dishes (dead lock-holder PID, transport exhaustion) reclaim stale `kitchen.lock` and resume without `--force` when safe. Interrupted probes reconcile sandboxes from `sandboxes/*` on disk on the next resume.
+
+### Reclaiming the lock
+
+`kitchen.lock` v2 records `ownerToken`, `pid`, `cwd`, `startedAt`, and `heartbeatAt`. A dead holder PID is reclaimed automatically. When the holder PID is still live but the heartbeat is stale, the challenger requests cooperative shutdown; pass `--takeover-stale` to become owner once that shutdown clears the stale entry. A live holder with a fresh heartbeat is never stolen, even with `--takeover-stale`.
 
 ## Writing good specs
 
@@ -220,8 +311,16 @@ All must exit 0 (`--dry-run` needs `CURSOR_API_KEY`; it prints the PLAN path).
 | Plating ENOENT on Windows | npm shim not directly spawnable | Automatic `cmd /c` retry; keep commands argv-safe |
 | Integrate conflict | Diverged source checkout | Resolve conflicts manually; parent worktree left intact |
 | Integrate refused: dirty source checkout | Uncommitted/untracked files in `--cwd` | Commit, stash, or gitignore them (e.g. stray log files), then retry |
-| Merge audit FIX loops on one step | Child work uncommitted, or child based on stale parent baseline | Check `git -C trees/step-<id> status` and `git log parent..child`; cook prompts now enforce commit + rebase |
+| Merge audit FIX loops on one step | Child work uncommitted, or rebase onto the current parent conflicted | Check `git -C trees/step-<id> status` and `git log parent..child`; the harness auto-rebases before each child audit, so a repeated FIX means a real conflict or uncommitted work |
+| Orphan `trees/step-*` left after an interrupted rank | Children retained by fix-on-child, then abandoned | `cook --resume --force` tears down every rank child and replans from the PLAN checklist |
+| Dish fails with `Branch "…" is already checked out at "…"` | A checkout **outside** the kitchen holds that step branch, so its worktree cannot be created. Squatters inside the kitchen are reclaimed automatically; external ones are never touched | Free the branch as the message says — `git worktree remove` that checkout if disposable, or switch it to another branch — then `--resume` |
+| `kitchen.lock` holder is alive but idle | Holder crashed without releasing; heartbeat is stale | Re-run with `--takeover-stale` to take ownership after cooperative shutdown |
+| `exceeded maxSupervisorRestartsWithoutPlanProgress` | The dish kept iterating but never completed a plan step — usually the chef replanning the same step forever | Read `PLAN.md` and `run.log` for the stuck step; settle it by hand or narrow the step, then `--resume`. Raising the budget only prolongs the spin |
 | `SUMMARY.md` missing on settled dish | Dish finished under older harness | `cook wait <id>` backfills the summary |
+| `cook investigate` needs web search | Provider lacks `webSearch` capability | Use the default `cursor` provider |
+| Probe stuck after transport exhaustion | Provider disconnect during forage/synthesis | `cook investigate --resume [probeId]`; check `recoveryNotes` in `cook status --probe` |
+| Burner angles dropped | No focal test (`--test`) supplied | Pass `--test <cmd>` when burners are needed; patches are spikes only — never apply verbatim |
+| `FINDINGS.md` references a patch | Burner diff is evidence, not a plan | Re-derive the change from the verdict in a later `cook` run; do not cherry-pick `patches/*.diff` |
 
 ## Source layout
 
@@ -236,6 +335,7 @@ src/
   kitchen/          state, lock, worktrees, integrate, service summary
   loop/             rank-aware phase machine, transport retry, resume
   plating/          Course interface, CommandCourse, TasterCourse, pipeline
+  probe/            investigate phase machine, forager pool, burner sandboxes
   prompts/          template load + fill + plating vars
   selfcheck/        contract tests wired into npm run typecheck
   types/

@@ -104,7 +104,21 @@ function runHelpSelfcheck(): void {
   assertContains(exampleConfig, "shell: false", "example config shell false");
   assertContains(exampleConfig, "tokenized without a shell", "example config tokenization");
   assertContains(exampleConfig, "&&", "example config forbid &&");
-  assertContains(exampleConfig, "cmd /c", "example config windows recovery");
+  assertContains(help, "maxSupervisorRestartsWithoutProgress", "supervisor restarts key");
+  assertContains(help, "supervisorBackoffMaxMs", "supervisor backoff key");
+  const waitSectionEnd = help.indexOf("cook integrate");
+  const waitSection = waitSectionEnd >= 0 ? help.slice(help.indexOf("cook wait"), waitSectionEnd) : help;
+  assert(
+    !waitSection.includes("not yet implemented"),
+    "wait help must not claim unimplemented",
+  );
+  assertContains(help, "transport backoff", "wait transport backoff");
+  assertContains(help, "progress circuit breaker", "wait circuit breaker");
+  assertContains(help, "non-terminal dish", "wait api key note");
+  assertContains(help, "checkpoint write", "plating checkpoint idempotency");
+  assertContains(help, "idempotency", "plating idempotency");
+  assertContains(exampleConfig, '"maxSupervisorRestartsWithoutProgress"', "example config supervisor restarts key");
+  assertContains(exampleConfig, '"supervisorBackoffMaxMs"', "example config supervisor backoff key");
 }
 
 runHelpSelfcheck();

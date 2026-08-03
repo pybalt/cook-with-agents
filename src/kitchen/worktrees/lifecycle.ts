@@ -11,10 +11,12 @@ import {
   childBranchName,
   childWorktreePath,
   ensureTreesRootDir,
+  isPathInsideDishSession,
   isRegisteredWorktreePath,
   parentBranchName,
   parentWorktreePath,
   worktreeHasGitMarker,
+  worktreePathHoldingBranch,
 } from "./paths.js";
 import type {
   ChildWorktreeRef,
@@ -23,7 +25,12 @@ import type {
   WorktreeContext,
 } from "./types.js";
 import { commitWorktreeIfDirty } from "./child-commit.js";
-import { WorktreeMergeConflictError, WorktreeMergeRecoveryError } from "./types.js";
+import {
+  WorktreeBranchHeldError,
+  WorktreeMergeConflictError,
+  WorktreeMergeRecoveryError,
+  WorktreeRebaseConflictError,
+} from "./types.js";
 
 function resolveContext(ctx: WorktreeContext): WorktreeContext {
   return {
@@ -88,9 +95,28 @@ function healStaleWorktreeRegistration(
   removeRegisteredWorktree(git, sourceCheckout, worktreePath);
 }
 
+function releaseBranchHolderOrThrow(
+  git: GitRunner,
+  sourceCheckout: string,
+  dishSessionDir: string,
+  branch: string,
+  targetPath: string,
+): void {
+  const holder = worktreePathHoldingBranch(listWorktrees(git, sourceCheckout), branch);
+  if (holder === null || holder === resolve(targetPath)) {
+    return;
+  }
+  if (isPathInsideDishSession(dishSessionDir, holder)) {
+    removeRegisteredWorktree(git, sourceCheckout, holder);
+    return;
+  }
+  throw new WorktreeBranchHeldError(branch, holder, sourceCheckout);
+}
+
 function addWorktreeFromBranch(
   git: GitRunner,
   sourceCheckout: string,
+  dishSessionDir: string,
   worktreePath: string,
   branch: string,
 ): void {
@@ -99,6 +125,7 @@ function addWorktreeFromBranch(
       .exitCode === 0;
 
   if (branchExists) {
+    releaseBranchHolderOrThrow(git, sourceCheckout, dishSessionDir, branch, worktreePath);
     runGitOrThrow(git, sourceCheckout, ["worktree", "add", worktreePath, branch]);
   } else {
     runGitOrThrow(git, sourceCheckout, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
@@ -149,9 +176,49 @@ export function ensureParentWorktree(
   }
 
   healStaleWorktreeRegistration(git, resolved.sourceCheckout, path);
-  addWorktreeFromBranch(git, resolved.sourceCheckout, path, branch);
+  addWorktreeFromBranch(git, resolved.sourceCheckout, resolved.dishSessionDir, path, branch);
 
   return { path, branch };
+}
+
+function revParse(git: GitRunner, cwd: string, ref: string): string {
+  return runGitOrThrow(git, cwd, ["rev-parse", ref]).stdout.trim();
+}
+
+export function childNeedsRebaseOntoParent(
+  git: GitRunner,
+  parentPath: string,
+  parentBranch: string,
+  childBranch: string,
+): boolean {
+  const parentTip = revParse(git, parentPath, parentBranch);
+  const mergeBase = runGitOrThrow(git, parentPath, ["merge-base", parentBranch, childBranch])
+    .stdout.trim();
+  return mergeBase !== parentTip;
+}
+
+export function rebaseChildOntoParentIfStale(
+  ctx: WorktreeContext,
+  stepId: string,
+  git: GitRunner = createProcessGitRunner(),
+): "already-current" | "rebased" {
+  const resolved = resolveContext(ctx);
+  const parent = ensureParentWorktree(resolved, git);
+  const child = ensureChildWorktree(resolved, stepId, git);
+
+  if (!childNeedsRebaseOntoParent(git, parent.path, parent.branch, child.branch)) {
+    return "already-current";
+  }
+
+  commitWorktreeIfDirty(child.path, `child: sync before rebase step ${stepId}`, git);
+
+  const rebaseResult = runGitBestEffort(git, child.path, ["rebase", parent.branch]);
+  if (rebaseResult.exitCode === 0) {
+    return "rebased";
+  }
+
+  runGitBestEffort(git, child.path, ["rebase", "--abort"]);
+  throw new WorktreeRebaseConflictError(stepId, child.path, parent.branch);
 }
 
 export function ensureChildWorktree(
@@ -175,6 +242,13 @@ export function ensureChildWorktree(
       .exitCode === 0;
 
   if (branchExists) {
+    releaseBranchHolderOrThrow(
+      git,
+      resolved.sourceCheckout,
+      resolved.dishSessionDir,
+      branch,
+      path,
+    );
     runGitOrThrow(git, resolved.sourceCheckout, ["worktree", "add", path, branch]);
   } else {
     runGitOrThrow(git, resolved.sourceCheckout, [

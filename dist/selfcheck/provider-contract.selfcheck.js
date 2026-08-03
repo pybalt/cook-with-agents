@@ -1,0 +1,145 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
+import { createAgentProvider } from "../agents/create-agent-provider.js";
+import { adaptCookSessionPort } from "../loop/cook-port-adapter.js";
+import { isNodeTransportFailure } from "../agents/is-node-transport-failure.js";
+import { ProviderFatalError } from "../agents/errors.js";
+import { classifyProviderError } from "../providers/cursor/cursor-errors.js";
+function assert(condition, message) {
+    if (!condition) {
+        throw new Error(`provider-contract selfcheck failed: ${message}`);
+    }
+}
+function assertThrows(fn, messageIncludes) {
+    let thrown;
+    try {
+        fn();
+    }
+    catch (err) {
+        thrown = err;
+    }
+    if (!(thrown instanceof Error)) {
+        throw new Error("provider-contract selfcheck failed: expected Error to be thrown");
+    }
+    for (const needle of messageIncludes) {
+        assert(thrown.message.includes(needle), `error message must include ${JSON.stringify(needle)}`);
+    }
+}
+const MOCK_SESSION_ID = "mock-session-42";
+const MOCK_CHEF_OUTPUT = "mock-chef-output";
+class MockCookSession {
+    sessionId = MOCK_SESSION_ID;
+    async send(prompt) {
+        return `mock-send:${prompt}`;
+    }
+    async cancelActiveRun() {
+    }
+    async close() {
+    }
+}
+class MockAgentProvider {
+    async runChef(_prompt, _hooks) {
+        return MOCK_CHEF_OUTPUT;
+    }
+    async runTaster(_prompt, _hooks) {
+        return "TASTE: PASS";
+    }
+    async runForager(_params) {
+        return "FORAGE: done";
+    }
+    capabilities() {
+        return { webSearch: true };
+    }
+    createCookSession(params) {
+        const session = new MockCookSession();
+        if (params.existingSessionId) {
+            assert(params.existingSessionId === MOCK_SESSION_ID, "mock provider should receive existingSessionId when passed");
+        }
+        params.onSessionIdChange?.(session.sessionId);
+        return session;
+    }
+}
+function defaultGrillConfig() {
+    return {
+        chef: { id: "mock-chef" },
+        cook: { id: "mock-cook" },
+        cwd: process.cwd(),
+        kitchenDir: ".kitchen",
+        testCommand: "true",
+        testCommands: ["true"],
+        platingCourses: [{ kind: "command", command: "true" }],
+        maxIterations: 1,
+        maxFixAttemptsPerSlice: 1,
+        maxParallelSteps: 4,
+        maxTransportRetries: 3,
+        persistExecutorSession: false,
+        sessionTtlDays: 15,
+        maxSessions: 20,
+        apiKey: "mock-api-key",
+    };
+}
+async function runProviderSmoke() {
+    const provider = new MockAgentProvider();
+    const chefOutput = await provider.runChef("plan the dish");
+    assert(chefOutput === MOCK_CHEF_OUTPUT, "runChef should return mock chef output");
+    const tasterOutput = await provider.runTaster("verify brief");
+    assert(tasterOutput === "TASTE: PASS", "runTaster should return mock taster output");
+    const session = provider.createCookSession({
+        existingSessionId: MOCK_SESSION_ID,
+        onSessionIdChange: (id) => {
+            assert(id === MOCK_SESSION_ID, "onSessionIdChange should receive mock session id");
+        },
+    });
+    const cook = adaptCookSessionPort(session);
+    assert(cook.agentId === MOCK_SESSION_ID, "CookPort agentId should mirror sessionId");
+    const sendOutput = await cook.send("implement step");
+    assert(sendOutput === "mock-send:implement step", "send should delegate to mock session");
+    await cook.cancelActiveRun();
+    await cook.close();
+}
+function runUnknownProviderFailFast() {
+    assertThrows(() => createAgentProvider({
+        ...defaultGrillConfig(),
+        provider: "nope",
+    }), ['Unknown agent provider "nope"', 'only "cursor" is available']);
+}
+function collectTsFiles(dir) {
+    const files = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+            files.push(...collectTsFiles(fullPath));
+            continue;
+        }
+        if (entry.name.endsWith(".ts")) {
+            files.push(fullPath);
+        }
+    }
+    return files;
+}
+function runCursorSdkImportBoundary() {
+    const srcRoot = resolve(process.cwd(), "src");
+    const sdkImportPattern = /from\s+["']@cursor\/sdk["']|import\s*\(\s*["']@cursor\/sdk["']\s*\)/;
+    for (const filePath of collectTsFiles(srcRoot)) {
+        const relPath = relative(srcRoot, filePath).split(sep).join("/");
+        if (relPath.startsWith("providers/cursor/")) {
+            continue;
+        }
+        const content = readFileSync(filePath, "utf8");
+        assert(!sdkImportPattern.test(content), `@cursor/sdk import outside providers/cursor: ${relPath}`);
+    }
+}
+function runTransportClassification() {
+    const transportErr = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    assert(isNodeTransportFailure(transportErr), "ECONNRESET should classify as transport failure");
+    assert(classifyProviderError(transportErr) === "recoverable", "transport failure should classify as recoverable");
+    assert(classifyProviderError(new ProviderFatalError("invalid api key")) === "fatal", "ProviderFatalError should classify as fatal");
+}
+async function runProviderContractSelfcheck() {
+    await runProviderSmoke();
+    runUnknownProviderFailFast();
+    runCursorSdkImportBoundary();
+    runTransportClassification();
+}
+await runProviderContractSelfcheck();
+//# sourceMappingURL=provider-contract.selfcheck.js.map

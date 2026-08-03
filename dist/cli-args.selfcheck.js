@@ -1,0 +1,194 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { loadConfig, parseArgs, resolveTestCommands } from "./config/config.js";
+import { LockHeldError } from "./kitchen/lock.js";
+import { formatLogLine } from "./kitchen/state.js";
+function assert(condition, message) {
+    if (!condition) {
+        throw new Error(`cli-args selfcheck failed: ${message}`);
+    }
+}
+function assertRejects(fn, label) {
+    try {
+        fn();
+        throw new Error(`cli-args selfcheck failed: ${label} should throw`);
+    }
+    catch (err) {
+        if (err instanceof Error && err.message.startsWith("cli-args selfcheck failed:")) {
+            throw err;
+        }
+        assert(err instanceof Error && err.message.includes("Unknown flag"), `${label}: expected Unknown flag error, got ${String(err)}`);
+    }
+}
+function runCliArgsSelfcheck() {
+    const pkg = JSON.parse(readFileSync(resolve(process.cwd(), "package.json"), "utf8"));
+    assert(pkg.name === "cook-with-cursor", `package name should be cook-with-cursor`);
+    assert(pkg.bin?.cook === "./dist/cli.js", `bin.cook should point at ./dist/cli.js`);
+    assert(typeof pkg.scripts?.cook === "string", `scripts.cook should run the local CLI`);
+    const lockPkg = JSON.parse(readFileSync(resolve(process.cwd(), "package-lock.json"), "utf8"));
+    assert(lockPkg.name === "cook-with-cursor", `package-lock name should be cook-with-cursor`);
+    assert(lockPkg.packages?.[""]?.bin?.cook === "dist/cli.js", `package-lock bin.cook should point at dist/cli.js`);
+    assert(!lockPkg.packages?.[""]?.bin?.grill, `package-lock should not define grill bin`);
+    const chefCook = parseArgs([
+        "spec",
+        "--chef",
+        "grok-4.5",
+        "--cook",
+        "composer-2.5:fast=false",
+    ]);
+    assert(chefCook.chef?.id === "grok-4.5", "--chef should set chef model");
+    assert(chefCook.cook?.id === "composer-2.5", "--cook should set cook model");
+    const shortFlags = parseArgs(["spec", "-H", "grok-4.5", "-c", "composer-2.5"]);
+    assert(shortFlags.chef?.id === "grok-4.5", "-H should set chef model");
+    assert(shortFlags.cook?.id === "composer-2.5", "-c should set cook model");
+    assertRejects(() => parseArgs(["--orchestrator", "grok-4.5"]), "legacy --orchestrator");
+    assertRejects(() => parseArgs(["-o", "grok-4.5"]), "legacy -o");
+    assertRejects(() => parseArgs(["--executor", "composer-2.5"]), "legacy --executor");
+    assertRejects(() => parseArgs(["-e", "composer-2.5"]), "legacy -e");
+    const configDir = mkdtempSync(join(tmpdir(), "cook-config-selfcheck-"));
+    try {
+        writeFileSync(join(configDir, "cook.config.json"), JSON.stringify({
+            chef: { id: "file-chef" },
+            cook: { id: "file-cook" },
+            kitchenDir: ".my-kitchen",
+        }));
+        writeFileSync(join(configDir, "grill.config.json"), JSON.stringify({
+            chef: { id: "ignored-chef" },
+            kitchenDir: ".grill",
+        }));
+        const dishesCfg = loadConfig(["dishes", "--cwd", configDir]);
+        assert(dishesCfg.kitchenDir === ".my-kitchen", "cook.config.json kitchenDir should load for dishes");
+        const prevKey = process.env.CURSOR_API_KEY;
+        process.env.CURSOR_API_KEY = "test-key";
+        try {
+            const runCfg = loadConfig(["spec text", "--cwd", configDir]);
+            assert(runCfg.chef.id === "file-chef", "cook.config.json chef should load");
+            assert(runCfg.cook.id === "file-cook", "cook.config.json cook should load");
+            assert(runCfg.kitchenDir === ".my-kitchen", "cook.config.json kitchenDir should load for run");
+        }
+        finally {
+            if (prevKey === undefined) {
+                delete process.env.CURSOR_API_KEY;
+            }
+            else {
+                process.env.CURSOR_API_KEY = prevKey;
+            }
+        }
+    }
+    finally {
+        rmSync(configDir, { recursive: true, force: true });
+    }
+    const defaultDir = mkdtempSync(join(tmpdir(), "cook-config-default-"));
+    try {
+        writeFileSync(join(defaultDir, "grill.config.json"), JSON.stringify({
+            chef: { id: "ignored-chef" },
+            kitchenDir: ".grill",
+        }));
+        const defaultCfg = loadConfig(["dishes", "--cwd", defaultDir]);
+        assert(defaultCfg.kitchenDir === ".kitchen", `default kitchenDir should be .kitchen, got ${JSON.stringify(defaultCfg.kitchenDir)}`);
+    }
+    finally {
+        rmSync(defaultDir, { recursive: true, force: true });
+    }
+    const multiToken = parseArgs([
+        "spec",
+        "--test",
+        "npm",
+        "run",
+        "typecheck",
+        "--cwd",
+        ".",
+    ]);
+    assert(multiToken.testCommands[0] === "npm run typecheck", `multi-token --test: expected ["npm run typecheck"], got ${JSON.stringify(multiToken.testCommands)}`);
+    assert(multiToken.testCommands.length === 1, "single --test flag should yield one-element list");
+    assert(multiToken.cwd === resolve("."), `multi-token --cwd: expected ${JSON.stringify(resolve("."))}, got ${JSON.stringify(multiToken.cwd)}`);
+    const singleToken = parseArgs(["spec", "--test", "pytest"]);
+    assert(singleToken.testCommands.length === 1 && singleToken.testCommands[0] === "pytest", `single-token --test: expected ["pytest"], got ${JSON.stringify(singleToken.testCommands)}`);
+    const quoted = parseArgs(["spec", "--test", "npm run typecheck"]);
+    assert(quoted.testCommands[0] === "npm run typecheck", `quoted --test: expected "npm run typecheck", got ${JSON.stringify(quoted.testCommands)}`);
+    const multiTest = parseArgs([
+        "spec",
+        "--test",
+        "npm",
+        "run",
+        "typecheck",
+        "--test",
+        "npm",
+        "test",
+    ]);
+    assert(multiTest.testCommands.length === 2, `repeatable --test: expected 2 commands, got ${multiTest.testCommands.length}`);
+    assert(multiTest.testCommands[0] === "npm run typecheck" &&
+        multiTest.testCommands[1] === "npm test", `repeatable --test order: got ${JSON.stringify(multiTest.testCommands)}`);
+    assert(resolveTestCommands({
+        cliTestCommands: ["npm run typecheck", "npm test"],
+        fileTestCommands: ["ignored"],
+        fileTestCommand: "ignored",
+    }).join("|") === "npm run typecheck|npm test", "CLI --test list should override file testCommands");
+    assert(resolveTestCommands({
+        fileTestCommands: ["npm run lint", "npm test"],
+        fileTestCommand: "npm run typecheck",
+    }).join("|") === "npm run lint|npm test", "file testCommands should beat lone testCommand");
+    assert(resolveTestCommands({ fileTestCommand: "npm run typecheck" }).join("|") ===
+        "npm run typecheck", "lone testCommand should become one-element list");
+    assert(resolveTestCommands({}).join("|") === "npm test", "default testCommands should be npm test");
+    const mergeDir = mkdtempSync(join(tmpdir(), "cook-test-merge-selfcheck-"));
+    try {
+        writeFileSync(join(mergeDir, "cook.config.json"), JSON.stringify({
+            testCommand: "npm run typecheck",
+            testCommands: ["npm run lint", "npm test"],
+        }));
+        process.env.CURSOR_API_KEY = "test-key";
+        const fileArrayCfg = loadConfig(["spec", "--cwd", mergeDir]);
+        assert(fileArrayCfg.testCommands.join("|") === "npm run lint|npm test", "file testCommands array should load when CLI has no --test");
+        assert(fileArrayCfg.testCommand === "npm run lint", "testCommand should be first resolved testCommands entry");
+        const cliOverrideCfg = loadConfig([
+            "spec",
+            "--cwd",
+            mergeDir,
+            "--test",
+            "npm",
+            "run",
+            "typecheck",
+            "--test",
+            "npm",
+            "test",
+        ]);
+        assert(cliOverrideCfg.testCommands.join("|") === "npm run typecheck|npm test", "CLI --test should override file testCommands");
+    }
+    finally {
+        rmSync(mergeDir, { recursive: true, force: true });
+    }
+    const loneFileDir = mkdtempSync(join(tmpdir(), "cook-test-lone-selfcheck-"));
+    try {
+        writeFileSync(join(loneFileDir, "cook.config.json"), JSON.stringify({ testCommand: "npm run typecheck" }));
+        process.env.CURSOR_API_KEY = "test-key";
+        const loneCfg = loadConfig(["spec", "--cwd", loneFileDir]);
+        assert(loneCfg.testCommands.join("|") === "npm run typecheck", "lone file testCommand should resolve to one-element testCommands");
+    }
+    finally {
+        rmSync(loneFileDir, { recursive: true, force: true });
+    }
+    const dishesCmd = parseArgs(["dishes"]);
+    assert(dishesCmd.command === "dishes", "dishes should be parsed as command");
+    assert(dishesCmd.spec === "", "dishes command should not populate spec");
+    const sessionsAlias = parseArgs(["sessions"]);
+    assert(sessionsAlias.command === "dishes", "sessions should alias to dishes command");
+    assert(sessionsAlias.spec === "", "sessions alias should not populate spec");
+    const statusCmd = parseArgs(["--cwd", ".", "status"]);
+    assert(statusCmd.command === "status", "status should be parsed as command");
+    assert(statusCmd.cwd === resolve("."), "status command should honor --cwd");
+    const resumeId = parseArgs(["--resume", "20260101T000000Z-aaaa"]);
+    assert(resumeId.resume, "--resume should set resume flag");
+    assert(resumeId.resumeSessionId === "20260101T000000Z-aaaa", "--resume should capture session id");
+    const dryRun = parseArgs(["--dry-run", "ignored spec"]);
+    assert(dryRun.dryRun, "--dry-run should set dryRun flag");
+    assert(dryRun.spec === "ignored spec", "--dry-run should not consume spec as flag");
+    const iso = "2026-07-22T22:00:00.000Z";
+    assert(formatLogLine("chef is writing the recipe", iso) ===
+        "[cook 2026-07-22T22:00:00.000Z] chef is writing the recipe\n", "log lines should use [cook <iso>] prefix");
+    const lockErr = new LockHeldError(4242);
+    assert(lockErr.message === "kitchen already has a service in progress (pid 4242)", "lock busy message should use kitchen voice");
+}
+runCliArgsSelfcheck();
+//# sourceMappingURL=cli-args.selfcheck.js.map

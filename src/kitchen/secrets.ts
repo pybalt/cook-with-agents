@@ -36,6 +36,7 @@ export function redactSecrets(text: string, envApiKey?: string): string {
 
 export function serializeSessionState(session: SessionState): string {
   const copy = { ...session } as Record<string, unknown>;
+  delete copy.executorAgentId;
   for (const field of SESSION_SECRET_FIELDS) {
     delete copy[field];
   }

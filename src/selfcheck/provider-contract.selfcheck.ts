@@ -5,6 +5,8 @@ import type {
   AgentProvider,
   CookSessionPort,
   CreateCookSessionParams,
+  ForagerRunParams,
+  ProviderCapabilities,
 } from "../agents/provider.js";
 import type { AgentRunHooks } from "../agents/hooks.js";
 import { adaptCookSessionPort } from "../loop/cook-port-adapter.js";
@@ -58,6 +60,14 @@ class MockAgentProvider implements AgentProvider {
 
   async runTaster(_prompt: string, _hooks?: AgentRunHooks): Promise<string> {
     return "TASTE: PASS";
+  }
+
+  async runForager(_params: ForagerRunParams): Promise<string> {
+    return "FORAGE: done";
+  }
+
+  capabilities(): ProviderCapabilities {
+    return { webSearch: true };
   }
 
   createCookSession(params: CreateCookSessionParams): CookSessionPort {

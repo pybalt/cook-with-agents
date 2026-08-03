@@ -4,7 +4,12 @@ import {
   DagCycleError,
   DagDuplicateStepIdError,
   DagUnknownDependencyError,
+  computeCurrentStepScopeHash,
+  findCurrentStepScope,
+  listCurrentStepIds,
+  parseCurrentStepSection,
   parsePlanDag,
+  validateCurrentStepAgainstWave,
 } from "../dag/index.js";
 
 function assert(condition: boolean, message: string): void {
@@ -157,7 +162,165 @@ function runParseSelfcheck(): void {
     "dag step should depend on types",
   );
 
+  runCurrentStepSelfcheck();
   runForbiddenImportBoundary();
+}
+
+const WAVE_PLAN_HEADER = [
+  "# Plan",
+  "- [x] Step 0: hub (id: hub)",
+  "- [ ] Step 1: dental (id: dental) depends_on: [hub]",
+  "- [ ] Step 2: maternidad (id: maternidad) depends_on: [hub]",
+  "",
+  "## Current Step",
+];
+
+function alignedWavePlan(): string {
+  return [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Files: src/dental.ts",
+    "Acceptance criteria:",
+    "- dental query returns rows",
+    "",
+    "Step 2: maternidad — discovery (id: maternidad)",
+    "Files: src/maternidad.ts",
+    "Acceptance criteria:",
+    "- maternidad query returns rows",
+    "",
+  ].join("\n");
+}
+
+function bundledWavePlan(): string {
+  return [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Files: src/dental.ts, src/maternidad.ts, src/optica.ts",
+    "Acceptance criteria:",
+    "- cover dental, maternidad and optica in one pass",
+    "",
+  ].join("\n");
+}
+
+function runCurrentStepSelfcheck(): void {
+  const aligned = alignedWavePlan();
+  const section = parseCurrentStepSection(aligned);
+  assert(section.present, "aligned plan should expose a Current Step section");
+  assert(section.blocks.length === 2, "aligned plan should split into one block per ready step");
+  assert(
+    listCurrentStepIds(aligned).join(",") === "dental,maternidad",
+    "aligned plan should declare both wave step ids",
+  );
+
+  const dentalScope = findCurrentStepScope(aligned, "dental");
+  assert(!!dentalScope, "dental should resolve to its own Current Step block");
+  assert(
+    dentalScope!.includes("src/dental.ts") && !dentalScope!.includes("src/maternidad.ts"),
+    "step scope must not leak a sibling step's files",
+  );
+
+  assert(
+    validateCurrentStepAgainstWave(aligned, ["dental", "maternidad"]).ok,
+    "aligned Current Step should validate against its wave",
+  );
+
+  const bundled = bundledWavePlan();
+  const bundledResult = validateCurrentStepAgainstWave(bundled, ["dental", "maternidad"]);
+  assert(!bundledResult.ok, "bundled Current Step must be reported as drift");
+  assert(
+    !bundledResult.ok && bundledResult.missing.includes("maternidad"),
+    "bundled Current Step should report the undeclared wave step",
+  );
+  assert(
+    findCurrentStepScope(bundled, "maternidad") === undefined,
+    "a step with no Current Step block should have no scope",
+  );
+
+  const outOfWave = [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Files: src/dental.ts",
+    "",
+    "Step 2: maternidad — discovery (id: maternidad)",
+    "Files: src/maternidad.ts",
+    "",
+  ].join("\n");
+  const extraResult = validateCurrentStepAgainstWave(outOfWave, ["dental"]);
+  assert(!extraResult.ok, "declaring a step outside the wave must be reported");
+  assert(
+    !extraResult.ok && extraResult.extra.includes("maternidad"),
+    "out-of-wave step should be listed as extra",
+  );
+
+  const missingSection = [
+    "# Plan",
+    "- [x] Step 0: hub (id: hub)",
+    "- [ ] Step 1: dental (id: dental) depends_on: [hub]",
+    "",
+  ].join("\n");
+  assert(
+    !validateCurrentStepAgainstWave(missingSection, ["dental"]).ok,
+    "missing Current Step section must be reported as drift",
+  );
+  assert(
+    validateCurrentStepAgainstWave(missingSection, []).ok,
+    "an empty wave must never report drift",
+  );
+
+  const indexOnly = [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery",
+    "Files: src/dental.ts",
+    "Acceptance criteria:",
+    "- dental query returns rows",
+    "",
+  ].join("\n");
+  assert(
+    listCurrentStepIds(indexOnly).join(",") === "dental",
+    "a block without an explicit id should resolve through its step index",
+  );
+
+  const missingFiles = [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Acceptance criteria:",
+    "- dental query returns rows",
+    "",
+  ].join("\n");
+  assert(
+    !validateCurrentStepAgainstWave(missingFiles, ["dental"]).ok,
+    "missing Files: line must be reported as drift",
+  );
+
+  const missingAcceptance = [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Files: src/dental.ts",
+    "",
+  ].join("\n");
+  assert(
+    !validateCurrentStepAgainstWave(missingAcceptance, ["dental"]).ok,
+    "missing Acceptance criteria must be reported as drift",
+  );
+
+  const emptyAcceptance = [
+    ...WAVE_PLAN_HEADER,
+    "Step 1: dental — discovery (id: dental)",
+    "Files: src/dental.ts",
+    "Acceptance criteria:",
+    "",
+  ].join("\n");
+  assert(
+    !validateCurrentStepAgainstWave(emptyAcceptance, ["dental"]).ok,
+    "empty Acceptance criteria bullets must be reported as drift",
+  );
+
+  const hashA = computeCurrentStepScopeHash(aligned, ["dental", "maternidad"]);
+  const hashB = computeCurrentStepScopeHash(aligned, ["dental", "maternidad"]);
+  assert(hashA === hashB, "scope hash must be deterministic");
+  const altered = aligned.replace("src/dental.ts", "src/dental-v2.ts");
+  const hashAltered = computeCurrentStepScopeHash(altered, ["dental", "maternidad"]);
+  assert(hashA !== hashAltered, "scope hash must change when block bodies change");
 }
 
 runParseSelfcheck();

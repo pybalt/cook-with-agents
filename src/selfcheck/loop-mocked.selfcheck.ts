@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { RecoverableSessionError } from "../agents/errors.js";
+import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
 import { runGrillLoop } from "../loop/loop.js";
 import type { LoopPorts } from "../loop/loop-ports.js";
 import { loadSession, pathFor } from "../kitchen/state.js";
@@ -18,7 +18,38 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
-const MOCK_PLAN = [
+function mockPlanForSlice(sliceIndex: number): string {
+  if (sliceIndex === 0) {
+    return [
+      "# Plan",
+      "- [ ] Step 0: mise en place",
+      "- [ ] Step 1: sear the file",
+      "",
+      "## Current Step",
+      "Step 0: mise en place",
+      "Files: src/example.ts",
+      "Acceptance criteria:",
+      "- example criterion",
+      "",
+    ].join("\n");
+  }
+  return [
+    "# Plan",
+    "- [x] Step 0: mise en place",
+    "- [ ] Step 1: sear the file",
+    "",
+    "## Current Step",
+    "Step 1: sear the file",
+    "Files: src/sear.ts",
+    "Acceptance criteria:",
+    "- sear criterion",
+    "",
+  ].join("\n");
+}
+
+const MOCK_PLAN = mockPlanForSlice(0);
+
+const MOCK_PLAN_DRIFTED = [
   "# Plan",
   "- [ ] Step 0: mise en place",
   "- [ ] Step 1: sear the file",
@@ -27,6 +58,8 @@ const MOCK_PLAN = [
   "Step 0: mise en place",
   "",
 ].join("\n");
+
+const MOCK_PLAN_REPAIRED = MOCK_PLAN;
 
 function isReviewPrompt(prompt: string): boolean {
   return prompt.includes("You are the chef reviewing");
@@ -71,6 +104,7 @@ function createMockRankDeps(
       removeChildWorktree: (_ctx, stepId) => {
         tracker.removedStepIds.push(stepId);
       },
+      rebaseChildOntoParentIfStale: () => "already-current",
     },
   };
 }
@@ -116,7 +150,6 @@ function createMockPorts(
 ): LoopPorts {
   const reviewQueue = [...reviews];
   const cookQueue = [...cookOutputs];
-  let planWritten = false;
 
   return {
     runChef: async (cfg, prompt) => {
@@ -126,10 +159,10 @@ function createMockPorts(
         if (!session) {
           throw new Error("loop-mocked selfcheck failed: session missing during plan");
         }
-        if (!planWritten) {
-          writeFileSync(pathFor(harnessConfig, session.sessionId, "PLAN.md"), MOCK_PLAN);
-          planWritten = true;
-        }
+        writeFileSync(
+          pathFor(harnessConfig, session.sessionId, "PLAN.md"),
+          mockPlanForSlice(session.sliceIndex),
+        );
         return "planned";
       }
       tracker.reviewChefCwd = cfg.cwd;
@@ -153,7 +186,11 @@ function createMockPorts(
         combined: "ok",
       };
     },
-    acquireHarnessLock: () => ({ release() {} }),
+    acquireHarnessLock: () => ({
+      ownerToken: "mock",
+      heartbeat() {},
+      release() {},
+    }),
     installSignalHandlers: () => () => {},
   };
 }
@@ -441,9 +478,162 @@ async function runTransportExhaustionSelfcheck(): Promise<void> {
   });
 }
 
+async function runReviewFailThenPassSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const cookCwds: string[] = [];
+    const removed = { removedStepIds: [] as string[] };
+    const options = makeBaseOptions(cwd, {} as LoopPorts);
+    const cookOutputs = ["implemented", "implemented", "review fix applied"];
+    const basePorts = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: PASS", "VERDICT: FAIL", "VERDICT: DONE"],
+      cookOutputs,
+      tracker,
+    );
+    options.ports = {
+      ...basePorts,
+      createCook: (params) => ({
+        agentId: "mock-cook",
+        async send() {
+          cookCwds.push(params.config.cwd);
+          tracker.lastCookCwd = params.config.cwd;
+          return cookOutputs[cookCwds.length - 1] ?? "implemented";
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      }),
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 0, "review FAIL then fix then PASS should exit 0");
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after review fix run");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "done", "review fix path should finish with phase done");
+    assert(cookCwds.length === 3, "expected implement + implement + parent review fix cooks");
+    assert(
+      cookCwds[2] === loaded.parentWorktreePath,
+      "review fix cook must run on parent worktree, not child",
+    );
+    assert(
+      cookCwds[0] !== loaded.parentWorktreePath && cookCwds[1] !== loaded.parentWorktreePath,
+      "implement cooks must run in child worktrees",
+    );
+  });
+}
+
+async function runDryRunPlanFatalSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    const options = makeBaseOptions(cwd, {} as LoopPorts, { dryRun: true });
+    options.ports = {
+      ...createMockPorts(options, () => loadSession(options), [], [], tracker),
+      runChef: async () => {
+        throw new ProviderFatalError("plan auth revoked");
+      },
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 1, "dry-run plan provider-fatal should exit 1");
+
+    const loaded = loadSession(options);
+    if (loaded === null) {
+      throw new Error("dry-run fatal should create session");
+    }
+    assert(loaded.phase === "failed", "dry-run plan provider-fatal should set phase failed");
+    assert(
+      (loaded.recoveryNotes ?? "").includes("Provider fatal during chef plan"),
+      "dry-run plan provider-fatal should record recovery note",
+    );
+  });
+}
+
+async function runDriftedCurrentStepRepairSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    let planChefCalls = 0;
+    let cookSendCalls = 0;
+    let sawReplanDuringRepair = false;
+
+    const options = makeBaseOptions(cwd, {} as LoopPorts);
+    options.ports = {
+      runChef: async (cfg, prompt) => {
+        if (!isReviewPrompt(prompt)) {
+          tracker.planChefCwd = cfg.cwd;
+          planChefCalls += 1;
+          const session = sessionRef ?? loadSession(options);
+          if (!session) {
+            throw new Error("loop-mocked selfcheck failed: session missing during plan");
+          }
+          const plan =
+            planChefCalls === 1
+              ? MOCK_PLAN_DRIFTED
+              : mockPlanForSlice(session.sliceIndex);
+          writeFileSync(pathFor(options, session.sessionId, "PLAN.md"), plan);
+          const loaded = loadSession(options);
+          if (loaded?.recovery?.intent === "replan") {
+            sawReplanDuringRepair = true;
+          }
+          return "planned";
+        }
+        tracker.reviewChefCwd = cfg.cwd;
+        return "VERDICT: PASS\nVERDICT: DONE";
+      },
+      createCook: (params) => ({
+        agentId: "mock-cook",
+        async send() {
+          cookSendCalls += 1;
+          tracker.lastCookCwd = params.config.cwd;
+          return "implemented";
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      }),
+      runTests: async (cfg) => {
+        tracker.lastTestCwd = cfg.cwd;
+        return { exitCode: 0, stdout: "ok", stderr: "", combined: "ok" };
+      },
+      acquireHarnessLock: () => ({
+        ownerToken: "mock",
+        heartbeat() {},
+        release() {},
+      }),
+      installSignalHandlers: () => () => {},
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 0, "drift repair then PASS/DONE should exit 0");
+    assert(planChefCalls >= 2, "chef should plan once then repair drifted Current Step");
+    assert(sawReplanDuringRepair, "repair should set recovery.intent to replan");
+    assert(cookSendCalls > 0, "cook should run only after Current Step repair");
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after drift repair");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "done", "drift repair path should finish with phase done");
+  });
+}
+
 async function runLoopMockedSelfcheck(): Promise<void> {
   await runPassThenDoneSelfcheck();
+  await runDriftedCurrentStepRepairSelfcheck();
+  await runReviewFailThenPassSelfcheck();
   await runDryRunSkipsWorktreesSelfcheck();
+  await runDryRunPlanFatalSelfcheck();
   await runMissingVerdictSelfcheck();
   await runBlockedSelfcheck();
   await runShutdownCancelsChildSelfcheck();

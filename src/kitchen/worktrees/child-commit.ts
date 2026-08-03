@@ -14,10 +14,22 @@ export function commitWorktreeIfDirty(
   return true;
 }
 
+export function candidateRecoveryCommitMessage(stepId: string): string {
+  return "cook-recovery: candidate step " + stepId;
+}
+
+export function commitChildCandidateRecovery(
+  childPath: string,
+  stepId: string,
+  git: GitRunner = createProcessGitRunner(),
+): boolean {
+  return commitWorktreeIfDirty(childPath, candidateRecoveryCommitMessage(stepId), git);
+}
+
 export function commitChildWorktreeIfDirty(
   childPath: string,
   stepId: string,
   git: GitRunner = createProcessGitRunner(),
 ): boolean {
-  return commitWorktreeIfDirty(childPath, `cook: step ${stepId}`, git);
+  return commitWorktreeIfDirty(childPath, "cook: step " + stepId, git);
 }

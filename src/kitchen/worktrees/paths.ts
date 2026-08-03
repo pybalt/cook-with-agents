@@ -1,50 +1,28 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { WorktreeInvalidStepIdError, WorktreePathEscapeError } from "./types.js";
+import { join, resolve } from "node:path";
+import { assertSafeStepId, dishLayout } from "./layout.js";
 
-const SAFE_STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+export { assertSafeStepId } from "./layout.js";
 
-const TREES_DIR = "trees";
 const PARENT_DIR = "parent";
-const CHILD_DIR_PREFIX = "step-";
-
-function pathEscapesRoot(root: string, target: string, allowEqual: boolean): boolean {
-  const rel = relative(resolve(root), resolve(target));
-  if (!allowEqual && rel === "") return true;
-  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
-}
-
-export function assertSafeStepId(stepId: string): void {
-  if (!stepId || !SAFE_STEP_ID_PATTERN.test(stepId)) {
-    throw new WorktreeInvalidStepIdError(stepId);
-  }
-}
 
 export function assertPathInsideDishSession(dishSessionDir: string, targetPath: string): void {
-  const root = resolve(dishSessionDir);
-  const target = resolve(targetPath);
-  if (pathEscapesRoot(root, target, true)) {
-    throw new WorktreePathEscapeError(targetPath);
-  }
+  dishLayout(dishSessionDir, "").assertPathInsideSession(targetPath);
 }
 
 export function dishTreesRoot(dishSessionDir: string): string {
-  const root = resolve(dishSessionDir, TREES_DIR);
-  assertPathInsideDishSession(dishSessionDir, root);
-  return root;
+  return dishLayout(dishSessionDir, "").treesRoot;
 }
 
 export function parentWorktreePath(dishSessionDir: string): string {
-  const path = resolve(dishTreesRoot(dishSessionDir), PARENT_DIR);
-  assertPathInsideDishSession(dishSessionDir, path);
+  const layout = dishLayout(dishSessionDir, "");
+  const path = resolve(layout.treesRoot, PARENT_DIR);
+  layout.assertPathInsideSession(path);
   return path;
 }
 
 export function childWorktreePath(dishSessionDir: string, stepId: string): string {
-  assertSafeStepId(stepId);
-  const path = resolve(dishTreesRoot(dishSessionDir), `${CHILD_DIR_PREFIX}${stepId}`);
-  assertPathInsideDishSession(dishSessionDir, path);
-  return path;
+  return dishLayout(dishSessionDir, "").childPath(stepId);
 }
 
 export function parentBranchName(sessionId: string): string {
@@ -52,8 +30,7 @@ export function parentBranchName(sessionId: string): string {
 }
 
 export function childBranchName(sessionId: string, stepId: string): string {
-  assertSafeStepId(stepId);
-  return `dish/${sessionId}/${CHILD_DIR_PREFIX}${stepId}`;
+  return dishLayout(resolve("."), sessionId).branchName(stepId);
 }
 
 export function ensureTreesRootDir(dishSessionDir: string): string {
@@ -61,6 +38,35 @@ export function ensureTreesRootDir(dishSessionDir: string): string {
   mkdirSync(treesRoot, { recursive: true });
   assertPathInsideDishSession(dishSessionDir, treesRoot);
   return treesRoot;
+}
+
+export function isPathInsideDishSession(dishSessionDir: string, targetPath: string): boolean {
+  try {
+    assertPathInsideDishSession(dishSessionDir, targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function worktreePathHoldingBranch(
+  gitListOutput: string,
+  branch: string,
+): string | null {
+  const wanted = `refs/heads/${branch}`;
+  let currentPath: string | null = null;
+  for (const line of gitListOutput.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length).trim();
+      continue;
+    }
+    if (line.startsWith("branch ") && currentPath !== null) {
+      if (line.slice("branch ".length).trim() === wanted) {
+        return resolve(currentPath);
+      }
+    }
+  }
+  return null;
 }
 
 export function isRegisteredWorktreePath(gitListOutput: string, targetPath: string): boolean {

@@ -5,12 +5,14 @@ export type {
   WorktreeContext,
 } from "./types.js";
 export {
+  WorktreeBranchHeldError,
   WorktreeGitCommandError,
   WorktreeGitTimeoutError,
   WorktreeInvalidStepIdError,
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
   WorktreePathEscapeError,
+  WorktreeRebaseConflictError,
 } from "./types.js";
 export {
   createProcessGitRunner,
@@ -23,6 +25,7 @@ export {
   assertPathInsideDishSession,
   assertSafeStepId,
   childBranchName,
+  worktreePathHoldingBranch,
   childWorktreePath,
   dishTreesRoot,
   ensureTreesRootDir,
@@ -32,10 +35,38 @@ export {
   worktreeHasGitMarker,
 } from "./paths.js";
 export {
+  dishLayout,
+  probeLayout,
+  type SessionWorktreeLayout,
+} from "./layout.js";
+export {
+  captureSandboxDiff,
+  commitSandboxIfDirty,
+  ensureSandboxWorktree,
+  listOrphanSandboxIds,
+  removeSandboxWorktree,
+  type SandboxWorktreeRef,
+} from "./probe-lifecycle.js";
+export {
+  childNeedsRebaseOntoParent,
   ensureChildWorktree,
   ensureParentWorktree,
   mergeChildIntoParent,
+  rebaseChildOntoParentIfStale,
   removeChildWorktree,
   rollbackRankChildren,
 } from "./lifecycle.js";
-export { commitChildWorktreeIfDirty, commitWorktreeIfDirty } from "./child-commit.js";
+export {
+  candidateRecoveryCommitMessage,
+  commitChildCandidateRecovery,
+  commitChildWorktreeIfDirty,
+  commitWorktreeIfDirty,
+} from "./child-commit.js";
+export {
+  classifyChildCandidateAgainstParent,
+  deliverChildCandidate,
+  deliverChildCandidateWithDefaultGit,
+  formatCandidateRecoveryNote,
+  isHarnessCommitMessage,
+  type CandidateClassifyResult,
+} from "./candidate-delivery.js";
