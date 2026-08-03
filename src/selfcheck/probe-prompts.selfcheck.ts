@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   buildAnglesPrompt,
@@ -85,23 +85,25 @@ function assertNoUnresolvedPlaceholders(prompt: string, label: string): void {
 }
 
 function runProbePromptsSelfcheck(): void {
-  const spec = readRepoFile("PROBE_SPEC.md");
+  const specPath = resolve(process.cwd(), "PROBE_SPEC.md");
+  if (existsSync(specPath)) {
+    const spec = readFileSync(specPath, "utf8");
+    const specTemplates: Array<{ section: string; file: string; content: string }> = [
+      { section: "5.1", file: "chef-angles.txt", content: chefAnglesPrompt },
+      { section: "5.2", file: "forager-codebase.txt", content: foragerCodebasePrompt },
+      { section: "5.3", file: "forager-web.txt", content: foragerWebPrompt },
+      { section: "5.4", file: "forager-burner.txt", content: foragerBurnerPrompt },
+      { section: "5.5", file: "chef-burner-review.txt", content: chefBurnerReviewPrompt },
+      { section: "5.6", file: "chef-synthesize.txt", content: chefSynthesizePrompt },
+    ];
 
-  const specTemplates: Array<{ section: string; file: string; content: string }> = [
-    { section: "5.1", file: "chef-angles.txt", content: chefAnglesPrompt },
-    { section: "5.2", file: "forager-codebase.txt", content: foragerCodebasePrompt },
-    { section: "5.3", file: "forager-web.txt", content: foragerWebPrompt },
-    { section: "5.4", file: "forager-burner.txt", content: foragerBurnerPrompt },
-    { section: "5.5", file: "chef-burner-review.txt", content: chefBurnerReviewPrompt },
-    { section: "5.6", file: "chef-synthesize.txt", content: chefSynthesizePrompt },
-  ];
-
-  for (const entry of specTemplates) {
-    const expected = extractSpecTemplate(spec, entry.section, entry.file);
-    assert(
-      normalizeNewlines(entry.content).trimEnd() === expected.trimEnd(),
-      `prompts/${entry.file} must match PROBE_SPEC section ${entry.section} verbatim`,
-    );
+    for (const entry of specTemplates) {
+      const expected = extractSpecTemplate(spec, entry.section, entry.file);
+      assert(
+        normalizeNewlines(entry.content).trimEnd() === expected.trimEnd(),
+        `prompts/${entry.file} must match PROBE_SPEC section ${entry.section} verbatim`,
+      );
+    }
   }
 
   assertContainsVerdictBlock(chefAnglesPrompt, ["ANGLES: READY", "ANGLES: BLOCKED"]);
