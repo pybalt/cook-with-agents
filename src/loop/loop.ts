@@ -659,7 +659,7 @@ async function runRankWithChildFixLoop(
     session.fixAttempts += 1;
     saveSession(config, session);
 
-    if (mergeAuditFixAttempts >= config.maxFixAttemptsPerSlice) {
+    if (mergeAuditFixAttempts > config.maxFixAttemptsPerSlice) {
       const stepId = session.currentRankId ?? "unknown";
       escalateMergeAuditFixAttempts(config, session, stepId);
       return true;
@@ -721,7 +721,7 @@ async function phaseParentAuditRetry(
   rankDeps: RankWidth1Deps,
   parentCook: CookPort,
   isShutdownRequested: () => boolean,
-): Promise<"test-cycle" | "stopped"> {
+): Promise<"test-cycle" | "continue-rank" | "stopped"> {
   const waveStepIds =
     session.currentRankStepIds ?? (session.currentRankId ? [session.currentRankId] : []);
   if (waveStepIds.length === 0) {
@@ -772,12 +772,27 @@ async function phaseParentAuditRetry(
       }
       const merged = new Set(session.mergedRankStepIds ?? []);
       const mergedStepIds = waveStepIds.filter((stepId) => merged.has(stepId));
+      const unmergedStepIds = waveStepIds.filter((stepId) => !merged.has(stepId));
+      delete session.parentAuditFixAttempts;
+      clearSessionRecovery(session);
+
+      if (unmergedStepIds.length > 0) {
+        setCurrentRankStepIds(session, waveStepIds);
+        setCurrentRankStep(session, unmergedStepIds[0]);
+        session.phase = "rank";
+        saveSession(config, session);
+        log(
+          config,
+          session,
+          `parent merge audit passed with unmerged siblings [${unmergedStepIds.join(", ")}] — continuing rank`,
+        );
+        return "continue-rank";
+      }
+
       const completedStepIds = mergedStepIds.length > 0 ? mergedStepIds : [...waveStepIds];
       setCurrentRankStepIds(session, completedStepIds);
       setCurrentRankStep(session, completedStepIds[0]);
-      delete session.parentAuditFixAttempts;
       delete session.preWaveParentSha;
-      clearSessionRecovery(session);
       saveSession(config, session);
       log(config, session, "parent merge audit passed — proceeding to plating");
       return "test-cycle";
@@ -1173,7 +1188,7 @@ function dishStopExitCode(session: SessionState, shutdownRequested: boolean): nu
     return 1;
   }
   if (session.phase === "recovery") {
-    return 1;
+    return 0;
   }
   return 1;
 }
@@ -1607,16 +1622,19 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           loopEntry = "parent-audit-retry";
         } else if (loopEntry === "parent-audit-retry") {
           try {
-            if (
-              (await phaseParentAuditRetry(
-                config,
-                session,
-                rankDepsWithShutdown,
-                cook,
-                () => isShutdownOrLockLost(),
-              )) === "stopped"
-            ) {
+            const parentAuditResult = await phaseParentAuditRetry(
+              config,
+              session,
+              rankDepsWithShutdown,
+              cook,
+              () => isShutdownOrLockLost(),
+            );
+            if (parentAuditResult === "stopped") {
               return dishStopExitCode(session, shutdownRequested);
+            }
+            if (parentAuditResult === "continue-rank") {
+              loopEntry = "continue-rank";
+              continue;
             }
           } catch (err) {
             if (heartbeatLockLost) return 1;

@@ -31,6 +31,7 @@ export {
   dishTreesRoot,
   ensureTreesRootDir,
   isRegisteredWorktreePath,
+  normalizeForCompare,
   parentBranchName,
   parentWorktreePath,
   worktreeHasGitMarker,

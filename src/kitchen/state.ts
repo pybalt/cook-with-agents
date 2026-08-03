@@ -18,6 +18,7 @@ import { writeFileAtomic } from "./service-summary.js";
 import {
   createProcessGitRunner,
   dishTreesRoot,
+  normalizeForCompare,
   runGitBestEffort,
 } from "./worktrees/index.js";
 
@@ -323,26 +324,32 @@ export function verifySourceCheckoutBirth(
 }
 
 function sessionHasLiveWorktrees(config: GrillConfig, session: SessionState): boolean {
-  const git = createProcessGitRunner();
-  const listed = runGitBestEffort(git, config.cwd, ["worktree", "list", "--porcelain"]);
-  if (listed.exitCode !== 0) {
-    return false;
-  }
   const paths = [
     session.parentWorktreePath,
     ...Object.values(session.childWorktreePaths ?? {}),
   ].filter((path): path is string => !!path);
+  if (paths.length === 0) {
+    return false;
+  }
+
+  const git = createProcessGitRunner();
+  const listed = runGitBestEffort(git, config.cwd, ["worktree", "list", "--porcelain"]);
+  if (listed.exitCode !== 0) {
+    return paths.some((path) => existsSync(resolve(path)));
+  }
+
   for (const path of paths) {
     const resolved = resolve(path);
     if (!existsSync(resolved)) {
       continue;
     }
+    const resolvedCompare = normalizeForCompare(resolved);
     for (const line of listed.stdout.split(/\r?\n/)) {
       if (!line.startsWith("worktree ")) {
         continue;
       }
       const listedPath = resolve(line.slice("worktree ".length).trim());
-      if (listedPath === resolved) {
+      if (normalizeForCompare(listedPath) === resolvedCompare) {
         return true;
       }
     }

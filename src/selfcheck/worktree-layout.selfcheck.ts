@@ -135,14 +135,17 @@ function runSandboxLifecycleSelfcheck(git: GitRunner): void {
     const otherAngleId = "orphan-angle";
 
     const sandboxOnce = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
-    writeFileSync(join(sandboxOnce.path, "preserve.txt"), "keep me\n");
-    const sandboxTwice = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
-    assert(sandboxOnce.path === sandboxTwice.path, "ensureSandboxWorktree should be idempotent");
-    assert(
-      existsSync(join(sandboxOnce.path, "preserve.txt")),
-      "ensureSandboxWorktree should preserve an existing valid sandbox",
-    );
+    const sandboxCleanReuse = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
+    assert(sandboxOnce.path === sandboxCleanReuse.path, "ensureSandboxWorktree should be idempotent when clean");
     assert(existsSync(sandboxOnce.path), "sandbox worktree path should exist");
+
+    writeFileSync(join(sandboxOnce.path, "preserve.txt"), "keep me\n");
+    const sandboxDirtyReuse = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
+    assert(sandboxOnce.path === sandboxDirtyReuse.path, "dirty sandbox should recreate at the same path");
+    assert(
+      !existsSync(join(sandboxOnce.path, "preserve.txt")),
+      "ensureSandboxWorktree should recreate a dirty sandbox instead of reusing WIP",
+    );
     assert(
       sandboxOnce.branch === `probe/${probeId}/${angleId}`,
       "sandbox branch should follow probe layout",
@@ -154,13 +157,13 @@ function runSandboxLifecycleSelfcheck(git: GitRunner): void {
       assert(!rel.startsWith("..") && rel !== "", `path should stay inside probe dir: ${target}`);
     }
 
-    writeFileSync(join(sandboxOnce.path, "experiment.txt"), "changed\n");
+    writeFileSync(join(sandboxDirtyReuse.path, "experiment.txt"), "changed\n");
     assert(
-      commitSandboxIfDirty(probeDir, probeId, sandboxOnce.path, "probe: burner change", git),
+      commitSandboxIfDirty(probeDir, probeId, sandboxDirtyReuse.path, "probe: burner change", git),
       "commitSandboxIfDirty should commit dirty sandbox",
     );
 
-    const diff = captureSandboxDiff(probeDir, probeId, sandboxOnce.path, baseCommit, git);
+    const diff = captureSandboxDiff(probeDir, probeId, sandboxDirtyReuse.path, baseCommit, git);
     assert(diff.includes("experiment.txt"), "captureSandboxDiff should include sandbox changes");
     assert(diff.includes("+changed"), "captureSandboxDiff should return unified diff against base");
 

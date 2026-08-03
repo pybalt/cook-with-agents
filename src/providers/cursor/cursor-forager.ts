@@ -4,7 +4,7 @@ import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { ForagerRunParams } from "../../agents/provider.js";
 import type { AgentRole } from "../../types/usage.js";
-import { modelLabel, recordUsage } from "./cursor-shared.js";
+import { modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
 import {
   classifyProviderError,
   formatAgentRunFailure,
@@ -19,11 +19,13 @@ export async function runCursorForager(
   const model = config.forager ?? config.cook;
   log(config, null, `forager (${modelLabel(model)}, ${params.source}) running`);
   try {
-    const result = await Agent.prompt(params.prompt, {
-      apiKey: config.apiKey,
-      model,
-      local: { cwd: params.cwd, settingSources: [] },
-    });
+    const result = await withAgentDeadline(config, "forager", () =>
+      Agent.prompt(params.prompt, {
+        apiKey: config.apiKey,
+        model,
+        local: { cwd: params.cwd, settingSources: [] },
+      }),
+    );
     if (result.status === "error") {
       throw new ProviderFatalError(formatAgentRunFailure("forager", result));
     }

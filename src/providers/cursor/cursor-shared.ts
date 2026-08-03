@@ -27,28 +27,33 @@ export async function withAgentDeadline<T>(
   const deadlineMs = agentDeadlineMs(config);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let runPromise: Promise<T> | undefined;
   try {
-    return await Promise.race([
-      run(),
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(
-            new RecoverableSessionError(
-              `${role} agent call exceeded deadline (${deadlineMs}ms)`,
-            ),
-          );
-        }, deadlineMs);
-      }),
-    ]);
+    runPromise = run();
+    const timeoutPromise = new Promise<T>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(
+          new RecoverableSessionError(
+            `${role} agent call exceeded deadline (${deadlineMs}ms)`,
+          ),
+        );
+      }, deadlineMs);
+    });
+    return await Promise.race([runPromise, timeoutPromise]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
     }
-    if (timedOut && cancel) {
-      try {
-        await cancel();
-      } catch {
+    if (timedOut) {
+      if (runPromise) {
+        void runPromise.catch(() => {});
+      }
+      if (cancel) {
+        try {
+          await cancel();
+        } catch {
+        }
       }
     }
   }

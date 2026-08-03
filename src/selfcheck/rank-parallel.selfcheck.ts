@@ -1759,6 +1759,12 @@ function runWavePartialProgressDecisionSelfcheck(): void {
     noProgress.type === "transport-exhausted" && noProgress.madeProgress === false,
     "no sibling merge should keep madeProgress false",
   );
+
+  const loopSource = readFileSync(resolve(process.cwd(), "src/loop/loop.ts"), "utf8");
+  assert(
+    loopSource.includes('return "continue-rank"'),
+    "parent audit PASS with unmerged siblings must continue-rank instead of plating",
+  );
 }
 
 async function runSameIterationSiblingMergeSelfcheck(): Promise<void> {

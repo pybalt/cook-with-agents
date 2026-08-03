@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   openSync,
   readFileSync,
+  rmdirSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -19,7 +21,8 @@ const LOCK_FILE_NAME = "kitchen.lock";
 export const STALE_HEARTBEAT_MS = 120000;
 export const TAKEOVER_GRACE_MS = 10000;
 export const HEARTBEAT_INTERVAL_MS = 30000;
-const PROCESS_IDENTITY_TOLERANCE_MS = 15000;
+const PROCESS_IDENTITY_TOLERANCE_MS = 15 * 60 * 1000;
+const WORKER_STOP_GRACE_MS = 100;
 
 export class LockHeldError extends Error {
   readonly holderPid: number | null;
@@ -316,13 +319,14 @@ function buildV2Contents(
   dishId?: string,
 ): LockFileV2 {
   const now = new Date().toISOString();
+  const processStartMs = getProcessStartTimeMs(pid);
   return {
     version: 2,
     ownerToken,
     pid,
     dishId,
     cwd: resolve(config.cwd),
-    startedAt: now,
+    startedAt: processStartMs !== null ? new Date(processStartMs).toISOString() : now,
     heartbeatAt: now,
   };
 }
@@ -335,16 +339,52 @@ function readV2Lock(lockPath: string): LockFileV2 | null {
   return parsed.contents;
 }
 
-function updateHeartbeatOnDisk(lockPath: string, ownerToken: string): boolean {
-  const contents = readV2Lock(lockPath);
-  if (!contents || contents.ownerToken !== ownerToken) return false;
-  contents.heartbeatAt = new Date().toISOString();
-  try {
-    writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
-    return true;
-  } catch {
-    return false;
+function mutationGuardPath(lockPath: string): string {
+  return `${lockPath}.mut`;
+}
+
+function withLockMutationGuard<T>(lockPath: string, fn: () => T): T {
+  const guard = mutationGuardPath(lockPath);
+  const started = Date.now();
+  while (true) {
+    try {
+      mkdirSync(guard);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw err;
+      }
+      if (Date.now() - started > 5000) {
+        try {
+          rmdirSync(guard);
+        } catch {
+        }
+      }
+      sleepSync(5);
+    }
   }
+  try {
+    return fn();
+  } finally {
+    try {
+      rmdirSync(guard);
+    } catch {
+    }
+  }
+}
+
+function updateHeartbeatOnDisk(lockPath: string, ownerToken: string): boolean {
+  return withLockMutationGuard(lockPath, () => {
+    const contents = readV2Lock(lockPath);
+    if (!contents || contents.ownerToken !== ownerToken) return false;
+    contents.heartbeatAt = new Date().toISOString();
+    try {
+      writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function setLongOperationOnDisk(
@@ -352,35 +392,41 @@ function setLongOperationOnDisk(
   ownerToken: string,
   staleThresholdMs: number,
 ): boolean {
-  const contents = readV2Lock(lockPath);
-  if (!contents || contents.ownerToken !== ownerToken) return false;
-  contents.longOpUntil = new Date(Date.now() + staleThresholdMs).toISOString();
-  contents.heartbeatAt = new Date().toISOString();
-  try {
-    writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
-    return true;
-  } catch {
-    return false;
-  }
+  return withLockMutationGuard(lockPath, () => {
+    const contents = readV2Lock(lockPath);
+    if (!contents || contents.ownerToken !== ownerToken) return false;
+    contents.longOpUntil = new Date(Date.now() + staleThresholdMs).toISOString();
+    contents.heartbeatAt = new Date().toISOString();
+    try {
+      writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function clearLongOperationOnDisk(lockPath: string, ownerToken: string): boolean {
-  const contents = readV2Lock(lockPath);
-  if (!contents || contents.ownerToken !== ownerToken) return false;
-  delete contents.longOpUntil;
-  contents.heartbeatAt = new Date().toISOString();
-  try {
-    writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
-    return true;
-  } catch {
-    return false;
-  }
+  return withLockMutationGuard(lockPath, () => {
+    const contents = readV2Lock(lockPath);
+    if (!contents || contents.ownerToken !== ownerToken) return false;
+    delete contents.longOpUntil;
+    contents.heartbeatAt = new Date().toISOString();
+    try {
+      writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function removeLockIfTokenMatches(lockPath: string, ownerToken: string): void {
-  const contents = readV2Lock(lockPath);
-  if (!contents || contents.ownerToken !== ownerToken) return;
-  tryUnlink(lockPath);
+  withLockMutationGuard(lockPath, () => {
+    const contents = readV2Lock(lockPath);
+    if (!contents || contents.ownerToken !== ownerToken) return;
+    tryUnlink(lockPath);
+  });
 }
 
 function assertLockOwnership(lockPath: string, ownerToken: string): void {
@@ -392,20 +438,47 @@ function assertLockOwnership(lockPath: string, ownerToken: string): void {
 
 const HEARTBEAT_WORKER_SOURCE = `
 const { workerData } = require("node:worker_threads");
-const { readFileSync } = require("node:fs");
+const { mkdirSync, readFileSync, rmdirSync } = require("node:fs");
 const { writeFileSync } = require("node:fs");
 
-function tick() {
-  try {
-    const raw = readFileSync(workerData.lockPath, "utf8").trim();
-    const parsed = JSON.parse(raw);
-    if (parsed.ownerToken !== workerData.ownerToken) {
-      return;
+function withGuard(fn) {
+  const guard = workerData.lockPath + ".mut";
+  const started = Date.now();
+  while (true) {
+    try {
+      mkdirSync(guard);
+      break;
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") {
+        return;
+      }
+      if (Date.now() - started > 5000) {
+        try { rmdirSync(guard); } catch {}
+      }
+      const sab = new SharedArrayBuffer(4);
+      Atomics.wait(new Int32Array(sab), 0, 0, 5);
     }
-    parsed.heartbeatAt = new Date().toISOString();
-    writeFileSync(workerData.lockPath, JSON.stringify(parsed) + "\\n");
-  } catch {
   }
+  try {
+    fn();
+  } finally {
+    try { rmdirSync(guard); } catch {}
+  }
+}
+
+function tick() {
+  withGuard(() => {
+    try {
+      const raw = readFileSync(workerData.lockPath, "utf8").trim();
+      const parsed = JSON.parse(raw);
+      if (parsed.ownerToken !== workerData.ownerToken) {
+        return;
+      }
+      parsed.heartbeatAt = new Date().toISOString();
+      writeFileSync(workerData.lockPath, JSON.stringify(parsed) + "\\n");
+    } catch {
+    }
+  });
 }
 
 setInterval(tick, workerData.intervalMs);
@@ -532,6 +605,16 @@ function reclaimExistingLock(
   }
 
   if (!processMatchesLockIdentity(holderPid, lock)) {
+    const processStartMs = getProcessStartTimeMs(holderPid);
+    const lockStartMs = Date.parse(lock.startedAt);
+    if (
+      processStartMs !== null &&
+      Number.isFinite(lockStartMs) &&
+      processStartMs > lockStartMs + PROCESS_IDENTITY_TOLERANCE_MS
+    ) {
+      tryUnlink(lockPath);
+      return;
+    }
     throw new LockHeldError(
       holderPid,
       "lock pid does not match holder process identity",
@@ -547,7 +630,8 @@ function createHarnessLock(lockPath: string, ownerToken: string): HarnessLock {
   const heartbeatWorker = startBackgroundHeartbeatWorker(lockPath, ownerToken);
 
   const stopWorker = (): void => {
-    heartbeatWorker.terminate().catch(() => {});
+    void heartbeatWorker.terminate().catch(() => {});
+    sleepSync(WORKER_STOP_GRACE_MS);
   };
 
   return {

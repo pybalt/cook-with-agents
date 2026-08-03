@@ -81,6 +81,14 @@ export function classifyWaitOutcome(
   if (isLockBusyOutcome(outcome)) {
     return "ok";
   }
+  if (session.phase === "recovery") {
+    if (session.recovery?.cause === "transport") {
+      return "transport";
+    }
+    if (outcome.kind === "return") {
+      return "ok";
+    }
+  }
   const runnerClass = classifyRunnerOutcome(outcome);
   if (runnerClass !== "ok") {
     return runnerClass;

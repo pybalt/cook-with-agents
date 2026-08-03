@@ -153,7 +153,11 @@ export function ensureSandboxWorktree(
     !options.force &&
     isSandboxUsable(git, resolvedSource, probeDir, probeId, path, branch)
   ) {
-    return { angleId, path, branch };
+    const status = runGitBestEffort(git, path, ["status", "--porcelain"]);
+    const dirty = status.exitCode !== 0 || status.stdout.trim() !== "";
+    if (!dirty) {
+      return { angleId, path, branch };
+    }
   }
 
   releaseBranchHolderOrThrow(git, resolvedSource, probeDir, probeId, branch, path);

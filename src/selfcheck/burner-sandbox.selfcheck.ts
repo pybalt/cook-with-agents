@@ -493,19 +493,29 @@ async function runReconcileOrphansSelfcheck(git: GitRunner): Promise<void> {
   probe.sourceCheckoutPath = sourceCheckout;
   probe.angles = [
     {
-      id: "live-angle",
+      id: "planned-only",
       source: "codebase",
       brief: "brief",
     },
   ];
+  const livePath = join(probeDirFromConfig(config, probe.probeId), "sandboxes", "in-flight");
+  mkdirSync(livePath, { recursive: true });
+  writeFileSync(join(livePath, "wip.txt"), "keep\n");
+  probe.sandboxPaths = { "in-flight": livePath };
 
   const probeDirectory = probeDirFromConfig(config, probe.probeId);
   const orphanPath = join(probeDirectory, "sandboxes", "orphan-angle");
   mkdirSync(orphanPath, { recursive: true });
   writeFileSync(join(orphanPath, "stale.txt"), "stale\n");
+  const plannedOnlyPath = join(probeDirectory, "sandboxes", "planned-only");
+  mkdirSync(plannedOnlyPath, { recursive: true });
+  writeFileSync(join(plannedOnlyPath, "stale.txt"), "stale\n");
 
   reconcileOrphanSandboxes(config, probe, makeHarnessPorts(git));
   assert(!existsSync(orphanPath), "orphan sandbox directory must be removed");
+  assert(!existsSync(plannedOnlyPath), "planned angle without sandboxPaths must be treated as orphan");
+  assert(existsSync(livePath), "in-flight sandboxPaths entry must be preserved");
+  assert(probe.sandboxPaths?.["in-flight"] === livePath, "in-flight sandbox path must remain recorded");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

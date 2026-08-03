@@ -93,11 +93,11 @@ async function runConcurrencySelfcheck(): Promise<void> {
     async runBurner(): Promise<BurnerRunResult> {
       throw new Error("burner not expected in concurrency selfcheck");
     },
-    writeAngleReport(): ArtifactWriteResult {
+    writeAngleReport(_config, _probe, _angleId, body): ArtifactWriteResult {
       writeCalls += 1;
       return {
         path: "findings/angle.md",
-        body: "report",
+        body,
         strippedFencedBlocks: 0,
         truncatedLines: 0,
         truncatedBytes: 0,
@@ -136,11 +136,11 @@ async function runThrowIsolationSelfcheck(): Promise<void> {
     async runBurner(): Promise<BurnerRunResult> {
       throw new Error("burner not expected");
     },
-    writeAngleReport(_config, _probe, angleId): ArtifactWriteResult {
+    writeAngleReport(_config, _probe, angleId, body): ArtifactWriteResult {
       writeCalls.push(angleId);
       return {
         path: `findings/${angleId}.md`,
-        body: "report",
+        body,
         strippedFencedBlocks: 0,
         truncatedLines: 0,
         truncatedBytes: 0,
@@ -219,11 +219,11 @@ async function runBurnerDelegationSelfcheck(): Promise<void> {
       assert(input.spec.id === "burner-1", "burner port should receive burner spec");
       return { reportBody: "# burner-1 [burner]\nhypothesis: h\nproposed: CONFIRMED\niterations: 1\n" };
     },
-    writeAngleReport(): ArtifactWriteResult {
+    writeAngleReport(_config, _probe, _angleId, body): ArtifactWriteResult {
       writeCalls += 1;
       return {
         path: "findings/burner-1.md",
-        body: "report",
+        body,
         strippedFencedBlocks: 0,
         truncatedLines: 0,
         truncatedBytes: 0,
@@ -242,6 +242,16 @@ function runDirectWriteBoundarySelfcheck(): void {
   const source = readFileSync(resolve(process.cwd(), "src/probe/forager-pool.ts"), "utf8");
   assert(!source.includes("writeFileSync"), "forager-pool must not write artifacts directly");
   assert(!source.includes("mkdirSync"), "forager-pool must not create artifact directories");
+  assert(!source.includes("reset --hard"), "forager-pool must not destroy checkout with reset --hard");
+  assert(!source.includes("clean -fd"), "forager-pool must not destroy checkout with git clean -fd");
+  assert(
+    source.includes("validateAngleReportBody(written.body"),
+    "forager-pool must validate the post-strip written report body",
+  );
+  assert(
+    source.includes("mutated source checkout — blocked without restoring user work"),
+    "forager-pool must block on mutation without restoring user work",
+  );
 }
 
 async function runForagerPoolSelfcheck(): Promise<void> {

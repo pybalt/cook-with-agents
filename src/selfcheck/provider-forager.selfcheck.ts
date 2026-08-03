@@ -70,6 +70,9 @@ function runProviderContractAssertions(): void {
   assertContains(foragerSource, "classifyProviderError", "cursor-forager classifyProviderError");
   assertContains(foragerSource, "formatAgentRunFailure", "cursor-forager preserves run failure detail");
   assertContains(foragerSource, "ProviderFatalError", "cursor-forager uses ProviderFatalError for run failures");
+  assertContains(foragerSource, "withAgentDeadline", "cursor-forager must enforce agent deadline");
+  const sharedSource = readRepoFile("src/providers/cursor/cursor-shared.ts");
+  assertContains(sharedSource, "runPromise.catch(() => {})", "deadline race must absorb late run rejection");
 
   const cursorProviderSource = readRepoFile("src/providers/cursor/cursor-provider.ts");
   assertContains(cursorProviderSource, "webSearch: true", "cursor-provider capabilities webSearch");

@@ -364,11 +364,11 @@ export async function runBurner(
         const message = err instanceof Error ? err.message : String(err);
         ports.logProbe(config, probe, `burner ${angleId} — sandbox cleanup failed: ${message}`);
       }
-      clearSandboxPath(probe, angleId);
-      ports.saveProbe?.(config, probe);
       if (!cleanupFailed) {
+        clearSandboxPath(probe, angleId);
         ports.logProbe(config, probe, `burner ${angleId} — sandbox killed`);
       }
+      ports.saveProbe?.(config, probe);
     }
   }
 }
@@ -376,13 +376,10 @@ export async function runBurner(
 export function reconcileOrphanSandboxes(
   config: GrillConfig,
   probe: ProbeSessionState,
-  ports: Pick<BurnerSandboxPorts, "git" | "logProbe">,
+  ports: Pick<BurnerSandboxPorts, "git" | "logProbe" | "saveProbe">,
 ): void {
   const probeDirectory = probeDir(config, probe.probeId);
-  const preserveIds = new Set<string>([
-    ...(probe.angles ?? []).map((angle) => angle.id),
-    ...Object.keys(probe.sandboxPaths ?? {}),
-  ]);
+  const preserveIds = new Set<string>(Object.keys(probe.sandboxPaths ?? {}));
   const orphanIds = listOrphanSandboxIds(probeDirectory, [...preserveIds]);
   const sourceCheckout = probe.sourceCheckoutPath;
 
@@ -395,11 +392,12 @@ export function reconcileOrphanSandboxes(
       const message = err instanceof Error ? err.message : String(err);
       ports.logProbe(config, probe, `burner ${orphanId} — sandbox cleanup failed: ${message}`);
     }
-    clearSandboxPath(probe, orphanId);
     if (!cleanupFailed) {
+      clearSandboxPath(probe, orphanId);
       ports.logProbe(config, probe, `burner ${orphanId} — sandbox killed`);
     }
   }
+  ports.saveProbe?.(config, probe);
 }
 
 export function snapshotCheckoutTree(rootPath: string): string {

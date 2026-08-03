@@ -94,9 +94,16 @@ function isWorktreeUsable(
   git: GitRunner,
   sourceCheckout: string,
   worktreePath: string,
+  expectedBranch?: string,
 ): boolean {
   const listed = listWorktrees(git, sourceCheckout);
-  return isRegisteredWorktreePath(listed, worktreePath) && worktreeHasGitMarker(worktreePath);
+  if (!isRegisteredWorktreePath(listed, worktreePath) || !worktreeHasGitMarker(worktreePath)) {
+    return false;
+  }
+  if (!expectedBranch) {
+    return true;
+  }
+  return worktreeBranchAtPath(listed, worktreePath) === expectedBranch;
 }
 
 function healStaleWorktreeRegistration(
@@ -187,7 +194,7 @@ export function ensureParentWorktree(
   const path = parentWorktreePath(resolved.dishSessionDir);
   const branch = parentBranchName(resolved.sessionId);
 
-  if (isWorktreeUsable(git, resolved.sourceCheckout, path)) {
+  if (isWorktreeUsable(git, resolved.sourceCheckout, path, branch)) {
     return { path, branch };
   }
 
@@ -290,7 +297,7 @@ export function ensureChildWorktree(
   const path = childWorktreePath(resolved.dishSessionDir, stepId);
   const branch = childBranchName(resolved.sessionId, stepId);
 
-  if (isWorktreeUsable(git, resolved.sourceCheckout, path)) {
+  if (isWorktreeUsable(git, resolved.sourceCheckout, path, branch)) {
     return { stepId, path, branch };
   }
 

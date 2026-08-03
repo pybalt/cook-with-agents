@@ -9,8 +9,7 @@
   "files": [
     "dist",
     "prompts",
-    "README.md",
-    "PROBE_SPEC.md"
+    "README.md"
   ],
   "scripts": {
     "build": "tsc",

@@ -340,6 +340,16 @@ function runLockSelfcheck(): void {
       lostErr.message === "kitchen.lock ownership lost — stop mutating state immediately",
       "lock lost message should instruct callers to stop mutating state",
     );
+
+    const lockSource = readFileSync(resolve(process.cwd(), "src/kitchen/lock.ts"), "utf8");
+    assert(
+      lockSource.includes("withLockMutationGuard"),
+      "lock mutations must use withLockMutationGuard",
+    );
+    assert(
+      lockSource.includes("mutationGuardPath"),
+      "lock heartbeat worker must share a mutation guard path",
+    );
   } finally {
     for (const holder of spawnedHolders) {
       try {

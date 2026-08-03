@@ -1,6 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  classifyWaitOutcome,
+} from "../cli/wait-supervisor.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
 import { LockHeldError } from "../kitchen/lock.js";
@@ -79,6 +82,56 @@ function writeSession(
     recursive: true,
   });
   saveSession(config, session);
+}
+
+function runClassifyWaitOutcomeSelfcheck(): void {
+  const baseSession: SessionState = {
+    sessionId: DISH_ID,
+    spec: "spec",
+    phase: "recovery",
+    iteration: 1,
+    sliceIndex: 0,
+    fixAttempts: 0,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    recovery: {
+      intent: "continue-rank",
+      cause: "operational",
+      attempts: 1,
+      madeProgress: true,
+    },
+  };
+
+  assert(
+    classifyWaitOutcome({ kind: "return", exitCode: 0 }, baseSession) === "ok",
+    "recovery phase with exit 0 must be ok",
+  );
+  assert(
+    classifyWaitOutcome({ kind: "return", exitCode: 1 }, baseSession) === "ok",
+    "recovery phase with non-zero exit must not be treated as fatal operational",
+  );
+  assert(
+    classifyWaitOutcome(
+      { kind: "return", exitCode: 0 },
+      {
+        ...baseSession,
+        recovery: {
+          intent: "continue-rank",
+          cause: "transport",
+          attempts: 1,
+          madeProgress: false,
+        },
+      },
+    ) === "transport",
+    "recovery transport cause must classify as transport even on exit 0",
+  );
+  assert(
+    classifyWaitOutcome(
+      { kind: "return", exitCode: 1 },
+      { ...baseSession, phase: "implement", recovery: undefined },
+    ) === "operational",
+    "non-recovery non-zero exit remains operational",
+  );
 }
 
 async function runWaitIntegrateSelfcheck(): Promise<void> {
@@ -782,4 +835,5 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
   }
 }
 
+await runClassifyWaitOutcomeSelfcheck();
 await runWaitIntegrateSelfcheck();
