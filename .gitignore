@@ -3,3 +3,6 @@ dist/
 .kitchen/
 cook.config.json
 .env
+PROBE_SPEC.md
+HARDENING_SPEC.md
+
