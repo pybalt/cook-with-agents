@@ -1,4 +1,5 @@
 node_modules/
+dist/
 .kitchen/
 cook.config.json
 .env
