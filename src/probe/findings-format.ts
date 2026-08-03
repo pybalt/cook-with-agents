@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactSecrets } from "../kitchen/secrets.js";
 import { assertSafeSessionId, harnessRoot } from "../kitchen/state.js";
-import type { BurnerOutcome, ProbeSessionState } from "../types/probe.js";
+import type { BurnerOutcome, ForagerSource, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig } from "../types/types.js";
 
 const PROBES_DIR = "probes";
@@ -12,17 +12,19 @@ const FENCED_BLOCK_PATTERN = /```[\s\S]*?```/g;
 
 export type ArtifactCaps = {
   maxLines: number;
+  maxBytes: number;
 };
 
 export const ARTIFACT_CAPS = {
-  angleReport: { maxLines: 80 },
-  findings: { maxLines: 120 },
+  angleReport: { maxLines: 80, maxBytes: 16_384 },
+  findings: { maxLines: 120, maxBytes: 32_768 },
 } as const satisfies Record<string, ArtifactCaps>;
 
 export type EnforceArtifactCapsResult = {
   body: string;
   strippedFencedBlocks: number;
   truncatedLines: number;
+  truncatedBytes: number;
 };
 
 export type ArtifactWriteResult = EnforceArtifactCapsResult & {
@@ -84,16 +86,34 @@ function stripFencedCodeBlocks(body: string): { text: string; strippedCount: num
   return { text, strippedCount };
 }
 
+function truncateToBytes(text: string, maxBytes: number): { body: string; truncatedBytes: number } {
+  const encoded = Buffer.from(text, "utf8");
+  if (encoded.length <= maxBytes) {
+    return { body: text, truncatedBytes: 0 };
+  }
+  let end = maxBytes;
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  const dropped = encoded.length - end;
+  return {
+    body: encoded.subarray(0, end).toString("utf8"),
+    truncatedBytes: dropped,
+  };
+}
+
 export function enforceArtifactCaps(body: string, caps: ArtifactCaps): EnforceArtifactCapsResult {
   const { text: withoutFences, strippedCount } = stripFencedCodeBlocks(body);
-  const lines = withoutFences.split("\n");
+  const byteLimited = truncateToBytes(withoutFences, caps.maxBytes);
+  const lines = byteLimited.body.split("\n");
   const maxLines = caps.maxLines;
 
   if (lines.length <= maxLines) {
     return {
-      body: withoutFences,
+      body: byteLimited.body,
       strippedFencedBlocks: strippedCount,
       truncatedLines: 0,
+      truncatedBytes: byteLimited.truncatedBytes,
     };
   }
 
@@ -105,7 +125,68 @@ export function enforceArtifactCaps(body: string, caps: ArtifactCaps): EnforceAr
     body: kept.join("\n"),
     strippedFencedBlocks: strippedCount,
     truncatedLines: droppedLines,
+    truncatedBytes: byteLimited.truncatedBytes,
   };
+}
+
+export function validateAngleReportBody(body: string, source: ForagerSource): string | null {
+  const trimmed = body.trim();
+  if (trimmed.length === 0) {
+    return "empty angle report";
+  }
+  if (!/^#\s+\S+/m.test(trimmed)) {
+    return "missing heading";
+  }
+  if (source === "burner") {
+    if (!/^\s*hypothesis:/im.test(trimmed)) {
+      return "missing hypothesis";
+    }
+    if (!/^\s*proposed:\s*(CONFIRMED|REJECTED|INCONCLUSIVE)\b/im.test(trimmed)) {
+      return "missing proposed verdict";
+    }
+    if (!/^\s*iterations:\s*\d+\s*$/im.test(trimmed)) {
+      return "missing iterations";
+    }
+    return null;
+  }
+  if (!/^\s*verdict:/im.test(trimmed)) {
+    return "missing verdict";
+  }
+  if (!/^\s*confidence:\s*(high|med|low)\b/im.test(trimmed)) {
+    return "missing confidence";
+  }
+  return null;
+}
+
+export function validateFindingsBody(body: string): string | null {
+  const trimmed = body.trim();
+  if (trimmed.length === 0) {
+    return "empty findings";
+  }
+  if (!/^#\s+FINDINGS:/im.test(trimmed)) {
+    return "missing FINDINGS heading";
+  }
+  if (!/^\s*confidence:\s*(high|med|low)\b/im.test(trimmed)) {
+    return "missing confidence";
+  }
+  if (!/^##\s+verdict/im.test(trimmed)) {
+    return "missing verdict section";
+  }
+  if (!/^##\s+evidence/im.test(trimmed)) {
+    return "missing evidence section";
+  }
+  return null;
+}
+
+export function readBoundedArtifact(path: string, maxBytes: number): string {
+  if (!existsSync(path)) {
+    return "";
+  }
+  const raw = readFileSync(path);
+  if (raw.length <= maxBytes) {
+    return raw.toString("utf8");
+  }
+  return raw.subarray(0, maxBytes).toString("utf8");
 }
 
 export function formatBurnerVerdictsBlock(outcomes: BurnerOutcome[]): string {
@@ -142,6 +223,7 @@ function writeArtifact(
     body: redacted,
     strippedFencedBlocks: enforced.strippedFencedBlocks,
     truncatedLines: enforced.truncatedLines,
+    truncatedBytes: enforced.truncatedBytes,
   };
 }
 
@@ -155,7 +237,7 @@ export function writeAngleReport(
   return writeArtifact(config, path, body, ARTIFACT_CAPS.angleReport);
 }
 
-export function redactAngleReportOnDisk(
+export function quarantineAngleReportOnDisk(
   config: GrillConfig,
   probe: ProbeSessionState,
   angleId: string,
@@ -164,9 +246,16 @@ export function redactAngleReportOnDisk(
   if (!existsSync(path)) {
     return false;
   }
-  const raw = readFileSync(path, "utf8");
-  writeFileSync(path, redactSecrets(raw, config.apiKey));
+  rmSync(path, { force: true });
   return true;
+}
+
+export function redactAngleReportOnDisk(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  angleId: string,
+): boolean {
+  return quarantineAngleReportOnDisk(config, probe, angleId);
 }
 
 export function writeFindings(

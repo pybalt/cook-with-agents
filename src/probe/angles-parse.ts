@@ -7,6 +7,12 @@ const INJECTED_WEB_ANGLE_ID = "web-context";
 
 const KEY_VALUE_LINE = /^([a-z][a-z0-9-]*):\s*(.*)$/;
 const SAFE_ANGLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+const SHELL_WRAPPER_PATTERN =
+  /\b(?:cmd(?:\.exe)?\s+\/c|sh\s+-c|bash\s+-c|powershell(?:\.exe)?\s+(?:-|\/)(?:c|Command)|pwsh\s+(?:-|\/)(?:c|Command))\b/i;
+
+export function normalizeCommandWhitespace(command: string): string {
+  return command.trim().replace(/\s+/g, " ");
+}
 
 export type AngleAdjustmentKind =
   | "injected-web"
@@ -159,7 +165,7 @@ function assertNonEmptyBrief(spec: ForagerSpec): void {
   }
 }
 
-function assertBurnerFields(spec: ForagerSpec): void {
+function assertBurnerFields(spec: ForagerSpec, focalTest?: string | null): void {
   if (spec.source !== "burner") {
     return;
   }
@@ -168,6 +174,19 @@ function assertBurnerFields(spec: ForagerSpec): void {
   }
   if (spec.test.trim().length === 0) {
     throw new AnglesValidationError(spec.id, "burner angle requires test");
+  }
+  if (SHELL_WRAPPER_PATTERN.test(spec.test)) {
+    throw new AnglesValidationError(spec.id, "burner test must not use shell wrapper injection");
+  }
+  if (focalTest && focalTest.trim().length > 0) {
+    const normalizedTest = normalizeCommandWhitespace(spec.test);
+    const normalizedFocal = normalizeCommandWhitespace(focalTest);
+    if (normalizedTest !== normalizedFocal) {
+      throw new AnglesValidationError(
+        spec.id,
+        `burner test must match configured focal test ${JSON.stringify(focalTest)}`,
+      );
+    }
   }
 }
 
@@ -254,13 +273,17 @@ function dropExcessBurners(
   return { specs: kept, adjustments };
 }
 
-export function validateAngles(specs: ForagerSpec[], limits: AngleLimits): ValidateAnglesResult {
+export function validateAngles(
+  specs: ForagerSpec[],
+  limits: AngleLimits,
+  focalTest?: string | null,
+): ValidateAnglesResult {
   assertUniqueIds(specs);
   for (const spec of specs) {
     assertValidId(spec);
     assertKnownSource(spec);
     assertNonEmptyBrief(spec);
-    assertBurnerFields(spec);
+    assertBurnerFields(spec, focalTest);
   }
 
   const clamped = clampBurnerIterations(specs, limits);

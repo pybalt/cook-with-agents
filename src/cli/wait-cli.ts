@@ -1,4 +1,5 @@
 import type { GrillRunOptions, SessionState } from "../types/types.js";
+import { applyImmutableRunGates } from "../config/config.js";
 import {
   loadSessionById,
   resolveDishId,
@@ -67,8 +68,12 @@ export async function runWaitCommand(
   const supervisorState = createWaitSupervisorState();
   recordSessionProgress(supervisorState, session);
 
+  const gatedConfig: GrillRunOptions = session.runGates
+    ? { ...config, ...applyImmutableRunGates(config, session.runGates) }
+    : config;
+
   const resumeOptions: GrillRunOptions = {
-    ...config,
+    ...gatedConfig,
     command: "run",
     resume: true,
     resumeSessionId: dishId,
@@ -96,7 +101,7 @@ export async function runWaitCommand(
       return printTerminalSummary(config, session);
     }
 
-    const decision = decideAfterRunner(config, supervisorState, session, outcome);
+    const decision = decideAfterRunner(gatedConfig, supervisorState, session, outcome);
     if (decision.action === "fatal") {
       console.error(decision.message);
       return 1;

@@ -95,6 +95,23 @@ function applyReviewedVerdict(
   outcome.discarded = verdict === "REJECTED";
 }
 
+export function reconcileBurnerVerdictWithExitCodes(
+  outcome: BurnerOutcome,
+  verdict: BurnerVerdict,
+): BurnerVerdict {
+  if (verdict !== "CONFIRMED") {
+    return verdict;
+  }
+  if (outcome.experimentExitCode !== 0) {
+    return "INCONCLUSIVE";
+  }
+  const regressionFailures = Object.values(outcome.regressionResults).some((code) => code !== 0);
+  if (regressionFailures) {
+    return "INCONCLUSIVE";
+  }
+  return verdict;
+}
+
 async function requestChefVerdict(
   ports: BurnerReviewPorts,
   prompt: string,
@@ -129,6 +146,16 @@ export async function reviewBurner(
       `burner ${outcome.angleId} — chef verdict missing, recording INCONCLUSIVE`,
     );
     verdict = "INCONCLUSIVE";
+  }
+
+  const reconciled = reconcileBurnerVerdictWithExitCodes(outcome, verdict);
+  if (reconciled !== verdict) {
+    ports.logProbe(
+      config,
+      probe,
+      `burner ${outcome.angleId} — chef said ${verdict} but exit codes contradict, recording ${reconciled}`,
+    );
+    verdict = reconciled;
   }
 
   applyReviewedVerdict(outcome, verdict);

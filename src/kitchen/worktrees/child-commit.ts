@@ -12,6 +12,11 @@ export function commitWorktreeIfDirty(
   git: GitRunner = createProcessGitRunner(),
 ): boolean {
   const status = runGitBestEffort(git, worktreePath, ["status", "--porcelain"]);
+  if (status.exitCode !== 0) {
+    throw new Error(
+      status.stderr.trim() || `git status failed in worktree "${worktreePath}"`,
+    );
+  }
   if (status.stdout.trim() === "") {
     return false;
   }

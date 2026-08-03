@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseTestCommandArgv } from "../config/config.js";
-import { COMMAND_TIMEOUT_MS, spawnCommandSync } from "../plating/spawn-command.js";
+import { COMMAND_TIMEOUT_MS, escapeCmdMeta, spawnCommandSync } from "../plating/spawn-command.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -34,6 +34,15 @@ function runSpawnCommandSelfcheck(): void {
   assertThrows(() => parseTestCommandArgv(""), "empty testCommand");
   assertThrows(() => parseTestCommandArgv("   "), "whitespace-only testCommand");
   assertThrows(() => parseTestCommandArgv("npm\0run"), "NUL in testCommand");
+
+  assert(
+    escapeCmdMeta("%CD%") === "%%CD%%",
+    "cmd metacharacters must be escaped before cmd /c shim",
+  );
+  assert(
+    escapeCmdMeta("hello!") === "hello^^!",
+    "delayed-expansion metacharacters must be escaped for cmd /c shim",
+  );
 
   if (process.platform === "win32") {
     const result = spawnCommandSync("npm", ["--version"], {

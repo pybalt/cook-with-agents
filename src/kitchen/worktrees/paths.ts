@@ -74,6 +74,24 @@ export function worktreePathHoldingBranch(
   return null;
 }
 
+export function worktreeBranchAtPath(gitListOutput: string, targetPath: string): string | null {
+  const normalized = normalizeForCompare(targetPath);
+  let currentPath: string | null = null;
+  for (const line of gitListOutput.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length).trim();
+      continue;
+    }
+    if (line.startsWith("branch ") && currentPath !== null) {
+      if (normalizeForCompare(currentPath) === normalized) {
+        const ref = line.slice("branch ".length).trim();
+        return ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+      }
+    }
+  }
+  return null;
+}
+
 export function isRegisteredWorktreePath(gitListOutput: string, targetPath: string): boolean {
   const normalized = normalizeForCompare(targetPath);
   for (const line of gitListOutput.split(/\r?\n/)) {

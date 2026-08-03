@@ -270,7 +270,42 @@ export function loadProbeById(config: GrillConfig, probeId: string): ProbeSessio
   } else {
     assertSafeSessionId(state.probeId);
   }
+  if (state.probeId !== probeId) {
+    throw new Error(`session probeId ${state.probeId} does not match ${probeId}`);
+  }
+  validateProbeSession(state);
   return state;
+}
+
+export function validateProbeSession(probe: ProbeSessionState): void {
+  if (!probe.probeId || !isSafeSessionId(probe.probeId)) {
+    throw new Error("probe session missing valid probeId");
+  }
+  if (!probe.sourceCheckoutPath || typeof probe.sourceCheckoutPath !== "string") {
+    throw new Error("probe session missing sourceCheckoutPath");
+  }
+  if (!probe.brief || typeof probe.brief !== "string") {
+    throw new Error("probe session missing brief");
+  }
+  if (!probe.phase) {
+    throw new Error("probe session missing phase");
+  }
+  const angleIds = new Set((probe.angles ?? []).map((angle) => angle.id));
+  for (const angleId of probe.completedAngleIds ?? []) {
+    if (!angleIds.has(angleId)) {
+      throw new Error(`completed angle ${angleId} not in planned angles`);
+    }
+  }
+  for (const angleId of probe.blockedAngleIds ?? []) {
+    if (!angleIds.has(angleId)) {
+      throw new Error(`blocked angle ${angleId} not in planned angles`);
+    }
+  }
+  for (const outcome of probe.burnerOutcomes ?? []) {
+    if (!angleIds.has(outcome.angleId)) {
+      throw new Error(`burner outcome ${outcome.angleId} not in planned angles`);
+    }
+  }
 }
 
 export function resolveProbeId(config: GrillConfig, probeId?: string): string | null {

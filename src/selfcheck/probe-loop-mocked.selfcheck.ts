@@ -213,7 +213,8 @@ function createMockPorts(
       saveProbe(input.config, input.probe);
       try {
         return {
-          reportBody: "# burn-angle [burner]\nproposed: CONFIRMED\niterations: 1\n",
+          reportBody:
+            "# burn-angle [burner]\nhypothesis: the flag gates the path\nproposed: CONFIRMED\niterations: 1\n",
         };
       } finally {
         removeSandboxWorktree(
@@ -289,8 +290,12 @@ function createMockPorts(
         ownerToken: "mock-lock",
         heartbeat() {
           tracker.heartbeatCalls += 1;
-          return true;
         },
+        refreshHeartbeat() {
+          tracker.heartbeatCalls += 1;
+        },
+        beginLongOperation() {},
+        endLongOperation() {},
         release() {
           tracker.releaseCalls += 1;
         },
@@ -367,7 +372,8 @@ async function runResumeForageSelfcheck(): Promise<void> {
     ];
     probe.angles = specs;
     probe.phase = "forage";
-    writeAngleReport(config, probe, "code-angle", "# code-angle [codebase]\nverdict: kept\n");
+    probe.completedAngleIds = ["code-angle"];
+    writeAngleReport(config, probe, "code-angle", "# code-angle [codebase]\nverdict: kept\nconfidence: high\n");
     saveProbe(config, probe);
 
     const tracker = createTracker();
@@ -397,8 +403,8 @@ async function runResumeSynthesizeSelfcheck(): Promise<void> {
     ];
     probe.phase = "synthesize";
     probe.completedAngleIds = ["code-angle", "web-angle"];
-    writeAngleReport(config, probe, "code-angle", "# code-angle\nverdict: ok\n");
-    writeAngleReport(config, probe, "web-angle", "# web-angle\nverdict: ok\n");
+    writeAngleReport(config, probe, "code-angle", "# code-angle\nverdict: ok\nconfidence: high\n");
+    writeAngleReport(config, probe, "web-angle", "# web-angle\nverdict: ok\nconfidence: high\n");
     saveProbe(config, probe);
 
     const tracker = createTracker();
@@ -492,8 +498,8 @@ async function runSynthesisReaskSelfcheck(): Promise<void> {
     assert(probe?.phase === "done", "probe should reach done after re-ask writes findings");
     assert(tracker.synthesizePrompts.length === 2, "missing findings should trigger one re-ask");
     assert(
-      tracker.synthesizePrompts[1]!.includes("FINDINGS.md missing or empty"),
-      "re-ask feedback should cite the missing findings file",
+      tracker.synthesizePrompts[1]!.includes("empty findings"),
+      "re-ask feedback should cite invalid findings",
     );
   });
 }

@@ -1,7 +1,14 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { assertKitchenDirContained } from "../kitchen/state.js";
-import type { GrillCommand, GrillConfig, GrillRunOptions, ModelConfig, PlatingCourseSpec } from "../types/types.js";
+import type {
+  GrillCommand,
+  GrillConfig,
+  GrillRunOptions,
+  ImmutableRunGates,
+  ModelConfig,
+  PlatingCourseSpec,
+} from "../types/types.js";
 
 interface FileConfig {
   chef?: ModelConfig;
@@ -926,6 +933,41 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     dryRun: parsed.dryRun,
     help: false,
     spec: parsed.spec,
+  };
+}
+
+export function captureImmutableRunGates(config: GrillConfig): ImmutableRunGates {
+  return {
+    chef: config.chef,
+    cook: config.cook,
+    taster: config.taster,
+    testCommand: config.testCommand,
+    testCommands: [...config.testCommands],
+    platingCourses: config.platingCourses.map((course) =>
+      course.kind === "command"
+        ? { kind: "command", command: course.command }
+        : { kind: "taster", brief: course.brief, label: course.label },
+    ),
+    maxParallelSteps: config.maxParallelSteps,
+    maxFixAttemptsPerSlice: config.maxFixAttemptsPerSlice,
+  };
+}
+
+export function applyImmutableRunGates(config: GrillConfig, gates: ImmutableRunGates): GrillConfig {
+  return {
+    ...config,
+    chef: gates.chef,
+    cook: gates.cook,
+    taster: gates.taster,
+    testCommand: gates.testCommand,
+    testCommands: [...gates.testCommands],
+    platingCourses: gates.platingCourses.map((course) =>
+      course.kind === "command"
+        ? { kind: "command", command: course.command }
+        : { kind: "taster", brief: course.brief, label: course.label },
+    ),
+    maxParallelSteps: gates.maxParallelSteps,
+    maxFixAttemptsPerSlice: gates.maxFixAttemptsPerSlice,
   };
 }
 

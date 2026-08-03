@@ -3,6 +3,7 @@ import { join, relative, resolve, sep } from "node:path";
 import {
   DagCycleError,
   DagDuplicateStepIdError,
+  DagInvalidPlanError,
   DagUnknownDependencyError,
   computeCurrentStepScopeHash,
   findCurrentStepScope,
@@ -122,6 +123,18 @@ function runParseSelfcheck(): void {
       ),
     DagDuplicateStepIdError,
     ["dup"],
+  );
+
+  assertThrows(
+    () =>
+      parsePlanDag(
+        [
+          "- [ ] Step 1: first (id: alpha)",
+          "- [ ] Step 1: second (id: beta)",
+        ].join("\n"),
+      ),
+    DagInvalidPlanError,
+    ["Duplicate plan step index", "1"],
   );
 
   assertThrows(

@@ -9,6 +9,8 @@ export interface PlatingFingerprintInput {
   sliceIndex: number;
   currentRankId?: string;
   currentRankStepIds?: readonly string[];
+  parentPath?: string;
+  worktreeDirtyHash?: string;
 }
 
 export function courseIdsFromPlatingSpecs(specs: readonly PlatingCourseSpec[]): string[] {
@@ -16,6 +18,25 @@ export function courseIdsFromPlatingSpecs(specs: readonly PlatingCourseSpec[]): 
 }
 
 const READ_PARENT_HEAD_SHA_TIMEOUT_MS = 30_000;
+const GIT_PORCELAIN_TIMEOUT_MS = 30_000;
+
+export function readWorktreeDirtyHash(parentPath: string): string {
+  const result = spawnSync("git", ["status", "--porcelain"], {
+    cwd: parentPath,
+    encoding: "utf8",
+    timeout: GIT_PORCELAIN_TIMEOUT_MS,
+  });
+  if (result.error) {
+    throw new Error(
+      `git status --porcelain failed in "${parentPath}": ${result.error.message}`,
+    );
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr ?? "").trim() || `exit code ${result.status}`;
+    throw new Error(`git status --porcelain failed in "${parentPath}": ${detail}`);
+  }
+  return createHash("sha256").update(result.stdout).digest("hex");
+}
 
 export function readParentHeadSha(parentPath: string): string {
   const result = spawnSync("git", ["rev-parse", "HEAD"], {
@@ -36,6 +57,9 @@ export function readParentHeadSha(parentPath: string): string {
 }
 
 export function computePlatingFingerprint(input: PlatingFingerprintInput): string {
+  const dirtyHash =
+    input.worktreeDirtyHash ??
+    (input.parentPath ? readWorktreeDirtyHash(input.parentPath) : "");
   const rankKey = [
     input.currentRankId ?? "",
     ...(input.currentRankStepIds ?? []),
@@ -43,6 +67,7 @@ export function computePlatingFingerprint(input: PlatingFingerprintInput): strin
   const payload = [
     input.courseIds.join("\0"),
     input.parentHeadSha,
+    dirtyHash,
     String(input.sliceIndex),
     rankKey,
   ].join("\n");

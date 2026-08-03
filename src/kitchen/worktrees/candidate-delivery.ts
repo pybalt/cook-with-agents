@@ -31,7 +31,11 @@ function revParse(git: GitRunner, cwd: string, ref: string): string {
 }
 
 function isWorktreeDirty(git: GitRunner, worktreePath: string): boolean {
-  return runGitBestEffort(git, worktreePath, ["status", "--porcelain"]).stdout.trim() !== "";
+  const status = runGitBestEffort(git, worktreePath, ["status", "--porcelain"]);
+  if (status.exitCode !== 0) {
+    return true;
+  }
+  return status.stdout.trim() !== "";
 }
 
 function listCommitMessagesAhead(

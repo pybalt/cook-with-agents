@@ -1,7 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { buildCommandCourses } from "../plating/course-registry.js";
 import {
   parseFailedCourseFromCombined,
@@ -11,6 +12,7 @@ import {
   computePlatingFingerprint,
   createPlatingCheckpoint,
   readParentHeadSha,
+  readWorktreeDirtyHash,
   recordPlatingCourseCompleted,
   validatePlatingCheckpointForResume,
 } from "../plating/plating-checkpoint.js";
@@ -348,6 +350,47 @@ async function runCoursePipelineSelfcheck(): Promise<void> {
     validatePlatingCheckpointForResume(checkpoint, driftFingerprint) === 0,
     "fingerprint drift should invalidate resume start index",
   );
+
+  const gitRepo = mkdtempSync(join(tmpdir(), "grill-plating-dirty-"));
+  try {
+    spawnSync("git", ["init"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["config", "user.email", "plating@test"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["config", "user.name", "plating selfcheck"], { cwd: gitRepo, encoding: "utf8" });
+    writeFileSync(join(gitRepo, "base.txt"), "base\n");
+    spawnSync("git", ["add", "base.txt"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["commit", "-m", "init"], { cwd: gitRepo, encoding: "utf8" });
+    const cleanHead = readParentHeadSha(gitRepo);
+    const cleanFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      parentPath: gitRepo,
+      sliceIndex: 0,
+    });
+    writeFileSync(join(gitRepo, "dirty.txt"), "dirty\n");
+    const dirtyFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      parentPath: gitRepo,
+      sliceIndex: 0,
+    });
+    assert(
+      cleanFingerprint !== dirtyFingerprint,
+      "uncommitted worktree changes must change plating fingerprint",
+    );
+    const explicitDirty = readWorktreeDirtyHash(gitRepo);
+    const explicitFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      worktreeDirtyHash: explicitDirty,
+      sliceIndex: 0,
+    });
+    assert(
+      explicitFingerprint === dirtyFingerprint,
+      "worktreeDirtyHash input should match parentPath-derived dirty fingerprint",
+    );
+  } finally {
+    rmSync(gitRepo, { recursive: true, force: true });
+  }
 }
 
 async function runFailedCourseResumeSelfcheck(): Promise<void> {

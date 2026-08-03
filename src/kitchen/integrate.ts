@@ -6,6 +6,7 @@ import {
 } from "./worktrees/index.js";
 import type { SessionState } from "../types/types.js";
 import { normalizeSourceCheckoutPath } from "./service-summary.js";
+import { verifySourceCheckoutBirth } from "./state.js";
 
 export interface IntegrateSuccess {
   status: "success";
@@ -94,6 +95,14 @@ export function integrateParentIntoSourceCheckout(
     return {
       status: "error",
       message: "Dish has no sourceCheckoutPath — cannot integrate",
+    };
+  }
+
+  const birthMismatch = verifySourceCheckoutBirth(session, sourceCheckout, git);
+  if (birthMismatch) {
+    return {
+      status: "error",
+      message: birthMismatch,
     };
   }
 

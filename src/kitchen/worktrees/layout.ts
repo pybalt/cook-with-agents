@@ -1,3 +1,4 @@
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { WorktreeInvalidStepIdError, WorktreePathEscapeError } from "./types.js";
 
@@ -22,6 +23,46 @@ function assertPathInside(root: string, targetPath: string, allowEqual: boolean)
   if (pathEscapesRoot(root, target, allowEqual)) {
     throw new WorktreePathEscapeError(targetPath);
   }
+}
+
+export function resolveRealPath(path: string): string {
+  try {
+    if (typeof realpathSync.native === "function") {
+      return realpathSync.native(path);
+    }
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function normalizeRealPath(path: string): string {
+  const normalized = resolveRealPath(path).replace(/\\/g, "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export function realpathIsInside(root: string, targetPath: string, allowEqual = true): boolean {
+  const rootReal = normalizeRealPath(root);
+  const targetReal = normalizeRealPath(targetPath);
+  if (allowEqual && targetReal === rootReal) {
+    return true;
+  }
+  const prefix = rootReal.endsWith("/") ? rootReal : `${rootReal}/`;
+  return targetReal.startsWith(prefix);
+}
+
+export function assertRealPathInside(root: string, targetPath: string, allowEqual = true): void {
+  if (!realpathIsInside(root, targetPath, allowEqual)) {
+    throw new WorktreePathEscapeError(targetPath);
+  }
+}
+
+export function safeRemoveDirectory(containmentRoot: string, targetPath: string): void {
+  if (!existsSync(targetPath)) {
+    return;
+  }
+  assertRealPathInside(containmentRoot, targetPath, true);
+  rmSync(targetPath, { recursive: true, force: true });
 }
 
 export function assertSafeStepId(stepId: string): void {

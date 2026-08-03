@@ -1,4 +1,5 @@
 import { Agent } from "@cursor/sdk";
+import { ProviderFatalError } from "../../agents/errors.js";
 import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { ForagerRunParams } from "../../agents/provider.js";
@@ -6,6 +7,7 @@ import type { AgentRole } from "../../types/usage.js";
 import { modelLabel, recordUsage } from "./cursor-shared.js";
 import {
   classifyProviderError,
+  formatAgentRunFailure,
   toProviderStartupFatalError,
   toRecoverableSessionError,
 } from "./cursor-errors.js";
@@ -23,11 +25,21 @@ export async function runCursorForager(
       local: { cwd: params.cwd, settingSources: [] },
     });
     if (result.status === "error") {
-      throw new Error(`forager run failed: ${result.result ?? result.id}`);
+      throw new ProviderFatalError(formatAgentRunFailure("forager", result));
+    }
+    if (result.status === "cancelled") {
+      throw new ProviderFatalError(formatAgentRunFailure("forager", result, "cancelled"));
     }
     recordUsage(config, "forager" as AgentRole, result, params.hooks);
-    return result.result ?? "";
+    const output = result.result ?? "";
+    if (!output.trim()) {
+      throw new ProviderFatalError(formatAgentRunFailure("forager", result, "empty output"));
+    }
+    return output;
   } catch (err) {
+    if (err instanceof ProviderFatalError) {
+      throw err;
+    }
     if (classifyProviderError(err) === "recoverable") {
       throw toRecoverableSessionError(err);
     }

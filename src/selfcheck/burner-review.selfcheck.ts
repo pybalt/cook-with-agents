@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
   buildBurnerReviewPromptForOutcome,
   parseBurnerVerdict,
+  reconcileBurnerVerdictWithExitCodes,
   reviewBurner,
   reviewBurners,
 } from "../probe/burner-review.js";
@@ -77,6 +78,20 @@ function runParseBurnerVerdictSelfcheck(): void {
     "last BURNER line wins",
   );
   assert(parseBurnerVerdict("no verdict") === null, "missing verdict is null");
+  assert(
+    reconcileBurnerVerdictWithExitCodes(
+      makeBurnerOutcome({ experimentExitCode: 1 }),
+      "CONFIRMED",
+    ) === "INCONCLUSIVE",
+    "CONFIRMED must be rejected when experiment fails",
+  );
+  assert(
+    reconcileBurnerVerdictWithExitCodes(
+      makeBurnerOutcome({ experimentExitCode: 0, regressionResults: { "npm test": 1 } }),
+      "CONFIRMED",
+    ) === "INCONCLUSIVE",
+    "CONFIRMED must be rejected when regression fails",
+  );
 }
 
 function runImportBoundarySelfcheck(): void {

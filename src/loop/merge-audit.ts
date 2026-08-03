@@ -1,5 +1,5 @@
 import type { AgentRunHooks } from "../agents/hooks.js";
-import { appendMergeAuditNotes, saveSession } from "../kitchen/state.js";
+import { appendMergeAuditNotes, pathFor, saveSession } from "../kitchen/state.js";
 import { childBranchName, parentBranchName } from "../kitchen/worktrees/index.js";
 import {
   chefMergeAuditChildPrompt,
@@ -34,11 +34,40 @@ function mergeAuditPromptVars(
   const childPaths = childWorktreePaths ?? session.childWorktreePaths;
   return {
     stepId,
-    planPath: `${config.kitchenDir}/dishes/${id}/PLAN.md`,
+    planPath: pathFor(config, id, "PLAN.md"),
     childWorktreePath: childPaths?.[stepId] ?? "(child worktree path not recorded)",
     parentWorktreePath: session.parentWorktreePath ?? config.cwd,
     childBranch: childBranchName(id, stepId),
     parentBranch: parentBranchName(id),
+  };
+}
+
+function mergeAuditParentPromptVars(
+  config: GrillConfig,
+  session: SessionState,
+  stepIds: readonly string[],
+  childWorktreePaths?: Record<string, string>,
+): Record<string, string> {
+  const id = session.sessionId;
+  const childPaths = childWorktreePaths ?? session.childWorktreePaths;
+  const stepIdList = stepIds.join(", ");
+  const childWorktreePathList =
+    stepIds.length === 0
+      ? "(no child worktree paths recorded)"
+      : stepIds
+          .map(
+            (stepId) =>
+              `${stepId}: ${childPaths?.[stepId] ?? "(child worktree path not recorded)"}`,
+          )
+          .join("\n");
+  return {
+    stepId: stepIdList,
+    stepIds: stepIdList,
+    planPath: pathFor(config, id, "PLAN.md"),
+    childWorktreePath: childWorktreePathList,
+    parentWorktreePath: session.parentWorktreePath ?? config.cwd,
+    parentBranch: parentBranchName(id),
+    childBranch: stepIds.map((stepId) => childBranchName(id, stepId)).join(", "),
   };
 }
 
@@ -121,25 +150,26 @@ export function createChefMergeAuditPorts(
       }
       return audit;
     },
-    async runParentMergeAudit(stepId, childWorktreePaths) {
+    async runParentMergeAudit(stepIds, childWorktreePaths) {
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
+      const waveStepIds = stepIds.length > 0 ? [...stepIds] : [""];
       const prompt = fill(
         chefMergeAuditParentPrompt,
-        mergeAuditPromptVars(harnessConfig, session, stepId, childWorktreePaths),
+        mergeAuditParentPromptVars(harnessConfig, session, waveStepIds, childWorktreePaths),
       );
       const audit = await runMergeAuditWithFormatReprompt(
         harnessConfig,
         session,
         "parent",
-        `parent merge audit ${stepId}`,
+        `parent merge audit [${waveStepIds.join(", ")}]`,
         prompt,
         runChef,
         chefConfig,
         hooks,
       );
       if (audit.status !== "transport-exhausted") {
-        appendMergeAuditNotes(session, `parent:${stepId}`, audit.output);
+        appendMergeAuditNotes(session, `parent:${waveStepIds.join("+")}`, audit.output);
         saveSession(harnessConfig, session);
       }
       return audit;

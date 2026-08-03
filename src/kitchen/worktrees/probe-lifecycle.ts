@@ -1,19 +1,25 @@
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { commitWorktreeIfDirty } from "./child-commit.js";
 import { runGitBestEffort, runGitOrThrow, type GitRunner } from "./git-runner.js";
-import { probeLayout } from "./layout.js";
+import { probeLayout, safeRemoveDirectory } from "./layout.js";
 import {
   isRegisteredWorktreePath,
   normalizeForCompare,
+  worktreeBranchAtPath,
+  worktreeHasGitMarker,
   worktreePathHoldingBranch,
 } from "./paths.js";
-import { WorktreeBranchHeldError } from "./types.js";
+import { WorktreeBranchHeldError, WorktreeGitCommandError } from "./types.js";
 
 export interface SandboxWorktreeRef {
   angleId: string;
   path: string;
   branch: string;
+}
+
+export interface EnsureSandboxOptions {
+  force?: boolean;
 }
 
 function listWorktrees(git: GitRunner, sourceCheckout: string): string {
@@ -28,45 +34,45 @@ function listWorktreesBestEffort(git: GitRunner, sourceCheckout: string): string
   }
 }
 
-function runGitQuiet(git: GitRunner, sourceCheckout: string, args: readonly string[]): void {
-  try {
-    runGitBestEffort(git, sourceCheckout, args);
-  } catch {
-  }
-}
-
 function pruneWorktrees(git: GitRunner, sourceCheckout: string): void {
-  runGitQuiet(git, sourceCheckout, ["worktree", "prune"]);
+  runGitBestEffort(git, sourceCheckout, ["worktree", "prune"]);
 }
 
-function removeDirectoryIfPresent(path: string): void {
-  if (!existsSync(path)) {
-    return;
-  }
-  try {
-    rmSync(path, { recursive: true, force: true });
-  } catch {
-  }
+function removeDirectoryIfPresent(containmentRoot: string, path: string): void {
+  safeRemoveDirectory(containmentRoot, path);
 }
 
 function removeRegisteredWorktree(
   git: GitRunner,
   sourceCheckout: string,
+  containmentRoot: string,
   worktreePath: string,
 ): void {
   const listed = listWorktreesBestEffort(git, sourceCheckout);
   if (listed !== null && !isRegisteredWorktreePath(listed, worktreePath)) {
-    removeDirectoryIfPresent(worktreePath);
+    removeDirectoryIfPresent(containmentRoot, worktreePath);
     pruneWorktrees(git, sourceCheckout);
     return;
   }
-  runGitQuiet(git, sourceCheckout, ["worktree", "remove", "--force", worktreePath]);
-  removeDirectoryIfPresent(worktreePath);
+  const removeResult = runGitBestEffort(git, sourceCheckout, [
+    "worktree",
+    "remove",
+    "--force",
+    worktreePath,
+  ]);
+  if (removeResult.exitCode !== 0) {
+    throw new WorktreeGitCommandError(
+      "worktree remove --force",
+      removeResult.exitCode,
+      removeResult.stderr.trim() || "git worktree remove failed",
+    );
+  }
+  removeDirectoryIfPresent(containmentRoot, worktreePath);
   pruneWorktrees(git, sourceCheckout);
 }
 
 function deleteBranchBestEffort(git: GitRunner, sourceCheckout: string, branch: string): void {
-  runGitQuiet(git, sourceCheckout, ["branch", "-D", branch]);
+  runGitBestEffort(git, sourceCheckout, ["branch", "-D", branch]);
 }
 
 function isPathInsideProbeSession(probeDir: string, probeId: string, targetPath: string): boolean {
@@ -91,7 +97,7 @@ function releaseBranchHolderOrThrow(
     return;
   }
   if (isPathInsideProbeSession(probeDir, probeId, holder)) {
-    removeRegisteredWorktree(git, sourceCheckout, holder);
+    removeRegisteredWorktree(git, sourceCheckout, probeDir, holder);
     return;
   }
   throw new WorktreeBranchHeldError(branch, holder, sourceCheckout);
@@ -107,12 +113,34 @@ function assertSandboxContained(probeDir: string, probeId: string, sandboxPath: 
   probeLayout(probeDir, probeId).assertPathInsideSession(sandboxPath);
 }
 
+function isSandboxUsable(
+  git: GitRunner,
+  sourceCheckout: string,
+  probeDir: string,
+  probeId: string,
+  path: string,
+  branch: string,
+): boolean {
+  if (!existsSync(path) || !worktreeHasGitMarker(path)) {
+    return false;
+  }
+  if (!isPathInsideProbeSession(probeDir, probeId, path)) {
+    return false;
+  }
+  const listed = listWorktreesBestEffort(git, sourceCheckout);
+  if (listed === null || !isRegisteredWorktreePath(listed, path)) {
+    return false;
+  }
+  return worktreeBranchAtPath(listed, path) === branch;
+}
+
 export function ensureSandboxWorktree(
   sourceCheckout: string,
   probeDir: string,
   probeId: string,
   angleId: string,
   git: GitRunner,
+  options: EnsureSandboxOptions = {},
 ): SandboxWorktreeRef {
   const resolvedSource = resolve(sourceCheckout);
   const layout = probeLayout(probeDir, probeId);
@@ -121,8 +149,17 @@ export function ensureSandboxWorktree(
   const path = layout.childPath(angleId);
   const branch = layout.branchName(angleId);
 
+  if (
+    !options.force &&
+    isSandboxUsable(git, resolvedSource, probeDir, probeId, path, branch)
+  ) {
+    return { angleId, path, branch };
+  }
+
   releaseBranchHolderOrThrow(git, resolvedSource, probeDir, probeId, branch, path);
-  removeRegisteredWorktree(git, resolvedSource, path);
+  if (existsSync(path)) {
+    removeRegisteredWorktree(git, resolvedSource, probeDir, path);
+  }
   deleteBranchBestEffort(git, resolvedSource, branch);
 
   runGitOrThrow(git, resolvedSource, ["worktree", "add", "-b", branch, path, "HEAD"]);
@@ -165,7 +202,7 @@ export function removeSandboxWorktree(
   const path = layout.childPath(angleId);
   const branch = layout.branchName(angleId);
 
-  removeRegisteredWorktree(git, resolvedSource, path);
+  removeRegisteredWorktree(git, resolvedSource, probeDir, path);
   deleteBranchBestEffort(git, resolvedSource, branch);
 }
 

@@ -13,12 +13,14 @@ import {
   runGitOrThrow,
   type GitRunner,
 } from "../kitchen/worktrees/index.js";
+import { ProviderFatalError } from "../agents/errors.js";
 import {
   parseProposedBurnerVerdict,
   reconcileOrphanSandboxes,
   runBurner,
   snapshotCheckoutTree,
 } from "../probe/burner-sandbox.js";
+import { ProbeTransportExhaustedError } from "../probe/probe-ports.js";
 import { initProbe } from "../probe/probe-state.js";
 import type { ForagerSpec, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig, TestResult } from "../types/types.js";
@@ -509,6 +511,88 @@ async function runReconcileOrphansSelfcheck(git: GitRunner): Promise<void> {
   }
 }
 
+async function runForagerFatalRethrowSelfcheck(git: GitRunner): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "cook-burner-fatal-"));
+  try {
+  const kitchenDir = ".kitchen-burner-fatal";
+  const sourceCheckout = join(root, "source");
+  mkdirSync(sourceCheckout, { recursive: true });
+  initGitRepo(sourceCheckout, git);
+
+  const passingFocal = "node -e process.exit(0)";
+  const config = makeConfig(root, kitchenDir, [passingFocal]);
+  const probe = initProbe(config, "forager fatal");
+  probe.sourceCheckoutPath = sourceCheckout;
+
+  const ports = makeHarnessPorts(git, {
+    foragerThrows: false,
+  });
+  ports.runForager = async () => {
+    throw new ProviderFatalError("forager 401 unauthorized");
+  };
+
+  let threw = false;
+  try {
+    await runBurner(config, probe, {
+      id: "forager-fatal",
+      source: "burner",
+      brief: "brief",
+      hypothesis: "h",
+      test: passingFocal,
+      maxIterations: 2,
+    }, ports);
+  } catch (err) {
+    threw = err instanceof ProviderFatalError;
+  }
+
+  assert(threw, "provider fatal must propagate from burner sandbox");
+  assert(
+    !existsSync(join(probeDirFromConfig(config, probe.probeId), "sandboxes", "forager-fatal")),
+    "sandbox must be destroyed after provider fatal",
+  );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runTransportFatalRethrowSelfcheck(git: GitRunner): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "cook-burner-transport-fatal-"));
+  try {
+  const kitchenDir = ".kitchen-burner-transport-fatal";
+  const sourceCheckout = join(root, "source");
+  mkdirSync(sourceCheckout, { recursive: true });
+  initGitRepo(sourceCheckout, git);
+
+  const passingFocal = "node -e process.exit(0)";
+  const config = makeConfig(root, kitchenDir, [passingFocal]);
+  const probe = initProbe(config, "transport fatal");
+  probe.sourceCheckoutPath = sourceCheckout;
+
+  const ports = makeHarnessPorts(git);
+  ports.runForager = async () => {
+    throw new ProbeTransportExhaustedError("forager angle");
+  };
+
+  let threw = false;
+  try {
+    await runBurner(config, probe, {
+      id: "transport-fatal",
+      source: "burner",
+      brief: "brief",
+      hypothesis: "h",
+      test: passingFocal,
+      maxIterations: 2,
+    }, ports);
+  } catch (err) {
+    threw = err instanceof ProbeTransportExhaustedError;
+  }
+
+  assert(threw, "transport exhausted must propagate from burner sandbox");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function runBurnerSandboxSelfcheck(): Promise<void> {
   const git = createProcessGitRunner();
   runParseProposedVerdictSelfcheck();
@@ -518,6 +602,8 @@ async function runBurnerSandboxSelfcheck(): Promise<void> {
   await runHarnessExitCodesSelfcheck(git);
   await runRegressionWhenFocalPassesSelfcheck(git);
   await runForagerThrowSelfcheck(git);
+  await runForagerFatalRethrowSelfcheck(git);
+  await runTransportFatalRethrowSelfcheck(git);
   await runFocalTestThrowSelfcheck(git);
   await runEmptyDiffSelfcheck(git);
   await runReconcileOrphansSelfcheck(git);

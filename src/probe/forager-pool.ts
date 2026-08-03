@@ -3,10 +3,16 @@ import {
   buildForagerCodebasePrompt,
   buildForagerWebPrompt,
 } from "../prompts/prompts.js";
+import {
+  createProcessGitRunner,
+  runGitBestEffort,
+  type GitRunner,
+} from "../kitchen/worktrees/index.js";
 import type { ForagerSpec, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig } from "../types/types.js";
 import {
-  redactAngleReportOnDisk,
+  quarantineAngleReportOnDisk,
+  validateAngleReportBody,
   type ArtifactWriteResult,
 } from "./findings-format.js";
 import { probeHarnessRelativePath } from "./probe-state.js";
@@ -39,6 +45,25 @@ function rethrowIfFatal(err: unknown): void {
   }
 }
 
+function isFatalError(err: unknown): boolean {
+  return err instanceof ProviderFatalError || err instanceof ProbeTransportExhaustedError;
+}
+
+function captureCheckoutSnapshot(cwd: string, git: GitRunner): string {
+  const status = runGitBestEffort(git, cwd, ["status", "--porcelain"]).stdout;
+  const diff = runGitBestEffort(git, cwd, ["diff"]).stdout;
+  return `${status}\n---\n${diff}`;
+}
+
+function restoreCheckout(cwd: string, git: GitRunner): void {
+  runGitBestEffort(git, cwd, ["reset", "--hard", "HEAD"]);
+  runGitBestEffort(git, cwd, ["clean", "-fd"]);
+}
+
+function resolveGit(ports: ForagerPoolPorts): GitRunner {
+  return ports.git ?? createProcessGitRunner();
+}
+
 function blockedOutcome(
   config: GrillConfig,
   probe: ProbeSessionState,
@@ -46,8 +71,8 @@ function blockedOutcome(
   angleId: string,
   reason: string,
 ): AngleRunOutcome {
-  if (redactAngleReportOnDisk(config, probe, angleId)) {
-    ports.logProbe(config, probe, `forager ${angleId} left a partial report — redacted on disk`);
+  if (quarantineAngleReportOnDisk(config, probe, angleId)) {
+    ports.logProbe(config, probe, `forager ${angleId} left a partial report — quarantined on disk`);
   }
   return { angleId, status: "blocked", reason };
 }
@@ -66,12 +91,15 @@ function logReportTrimNote(
   if (written.truncatedLines > 0) {
     notes.push(`truncated ${written.truncatedLines} line(s)`);
   }
+  if (written.truncatedBytes > 0) {
+    notes.push(`truncated ${written.truncatedBytes} byte(s)`);
+  }
   if (notes.length > 0) {
     ports.logProbe(config, probe, `forager ${angleId} report trimmed — ${notes.join(", ")}`);
   }
 }
 
-async function runBoundedParallel<T, R>(
+async function runBoundedParallelSettled<T, R>(
   items: readonly T[],
   limit: number,
   worker: (item: T) => Promise<R>,
@@ -82,6 +110,7 @@ async function runBoundedParallel<T, R>(
 
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let fatalErr: unknown = null;
 
   async function runWorker(): Promise<void> {
     while (true) {
@@ -90,12 +119,25 @@ async function runBoundedParallel<T, R>(
       if (index >= items.length) {
         return;
       }
-      results[index] = await worker(items[index]!);
+      try {
+        results[index] = await worker(items[index]!);
+      } catch (err) {
+        if (isFatalError(err)) {
+          fatalErr = err;
+        } else {
+          throw err;
+        }
+      }
     }
   }
 
   const workerCount = Math.min(limit, items.length);
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (fatalErr) {
+    throw fatalErr;
+  }
+
   return results;
 }
 
@@ -107,6 +149,8 @@ async function runCodebaseOrWebAngle(
 ): Promise<AngleRunOutcome> {
   const findingPath = findingRelativePath(config, probe.probeId, spec.id);
   const cwd = probe.sourceCheckoutPath;
+  const git = resolveGit(ports);
+  const checkoutBefore = captureCheckoutSnapshot(cwd, git);
 
   if (spec.source !== "codebase" && spec.source !== "web") {
     throw new Error(`expected codebase or web angle, got ${spec.source}`);
@@ -143,6 +187,13 @@ async function runCodebaseOrWebAngle(
     return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
+  const checkoutAfter = captureCheckoutSnapshot(cwd, git);
+  if (checkoutBefore !== checkoutAfter) {
+    restoreCheckout(cwd, git);
+    ports.logProbe(config, probe, `forager ${spec.id} mutated source checkout — restored`);
+    return blockedOutcome(config, probe, ports, spec.id, "source checkout mutated during read-only forage");
+  }
+
   const output = runResult.output.trim();
   if (!output) {
     const reason = "no agent output";
@@ -168,6 +219,12 @@ async function runCodebaseOrWebAngle(
     return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
+  const schemaError = validateAngleReportBody(reportBody, spec.source);
+  if (schemaError) {
+    ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${schemaError}`);
+    return blockedOutcome(config, probe, ports, spec.id, schemaError);
+  }
+
   const written = ports.writeAngleReport(config, probe, spec.id, reportBody);
   logReportTrimNote(config, probe, ports, spec.id, written);
   return { angleId: spec.id, status: "completed" };
@@ -186,6 +243,11 @@ async function runBurnerAngle(
       const reason = "empty burner report";
       ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
       return blockedOutcome(config, probe, ports, spec.id, reason);
+    }
+    const schemaError = validateAngleReportBody(reportBody, "burner");
+    if (schemaError) {
+      ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${schemaError}`);
+      return blockedOutcome(config, probe, ports, spec.id, schemaError);
     }
     const written = ports.writeAngleReport(config, probe, spec.id, reportBody);
     logReportTrimNote(config, probe, ports, spec.id, written);
@@ -216,7 +278,7 @@ export async function runForagerPool(
   specs: readonly ForagerSpec[],
   ports: ForagerPoolPorts,
 ): Promise<ForagerPoolResult> {
-  const outcomes = await runBoundedParallel(
+  const outcomes = await runBoundedParallelSettled(
     specs,
     maxParallelForagers(config),
     (spec) => runAngle(config, probe, spec, ports),

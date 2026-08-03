@@ -241,6 +241,39 @@ hypothesis: maybe true
 `);
   assertThrows(() => validateAngles(missingTest, limits), "bad-burner", ["requires test"]);
 
+  const focalTest = "npm run typecheck";
+  const mismatchedBurner: ForagerSpec[] = [
+    {
+      id: "bad-test",
+      source: "burner",
+      brief: "wrong test",
+      hypothesis: "h",
+      test: "cmd /c npm run typecheck",
+      maxIterations: 3,
+    },
+  ];
+  assertThrows(
+    () => validateAngles(mismatchedBurner, limits, focalTest),
+    "bad-test",
+    ["shell wrapper injection"],
+  );
+
+  const wrongFocal: ForagerSpec[] = [
+    {
+      id: "wrong-focal",
+      source: "burner",
+      brief: "wrong focal",
+      hypothesis: "h",
+      test: "npm test",
+      maxIterations: 3,
+    },
+  ];
+  assertThrows(
+    () => validateAngles(wrongFocal, limits, focalTest),
+    "wrong-focal",
+    ["must match configured focal test"],
+  );
+
   const dottedId = parseAngles(`## api.v2 [codebase]
 brief: dotted id
 `);

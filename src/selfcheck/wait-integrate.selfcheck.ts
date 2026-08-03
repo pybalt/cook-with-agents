@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
+import { LockHeldError } from "../kitchen/lock.js";
 import { runIntegrateCommand } from "../cli/integrate-cli.js";
 import { runWaitCommand } from "../cli/wait-cli.js";
 import {
@@ -22,7 +23,9 @@ import {
 } from "../kitchen/integrate.js";
 import {
   pathFor,
+  recordSourceCheckoutBirth,
   saveSession,
+  verifySourceCheckoutBirth,
   writeCurrentSessionId,
 } from "../kitchen/state.js";
 
@@ -173,7 +176,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       },
     );
     assert(circuitExit === 1, "transport without progress should circuit-break");
-    assert(transportCalls >= 2, "transport retries should run before circuit-break");
+    assert(transportCalls >= 3, "transport retries should run before circuit-break");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -265,7 +268,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       },
     );
     assert(recoveryCauseExit === 1, "recovery transport cause without tuple advance should circuit-break");
-    assert(recoveryCauseCalls >= 2, "recovery transport cause should retry before circuit-break");
+    assert(recoveryCauseCalls >= 3, "recovery transport cause should retry before circuit-break");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -306,7 +309,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       },
     );
     assert(updatedAtExit === 1, "updatedAt-only bumps should count toward circuit-break");
-    assert(updatedAtCalls >= 2, "updatedAt-only bumps should retry before circuit-break");
+    assert(updatedAtCalls >= 3, "updatedAt-only bumps should retry before circuit-break");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -348,8 +351,43 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       },
     );
     assert(spinExit === 1, "iterating without plan progress should circuit-break");
-    assert(spinCalls >= 3, "plan-progress breaker should allow retries before tripping");
-    assert(spinCalls <= 6, "plan-progress breaker must not spin past its budget");
+    assert(spinCalls >= 4, "plan-progress breaker should allow budgeted retries before tripping");
+    assert(spinCalls <= 7, "plan-progress breaker must not spin far past its budget");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let lockBusyCalls = 0;
+    const lockBusyExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 1,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        lockBusyCalls += 1;
+        if (lockBusyCalls >= 4) {
+          finalizeDishTerminalState(config, settledDoneSession);
+          return 0;
+        }
+        throw new LockHeldError(4242);
+      },
+    );
+    assert(lockBusyExit === 0, "lock busy should backoff without tripping progress budget");
+    assert(lockBusyCalls >= 4, "lock busy should keep retrying until terminal");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -455,6 +493,8 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
     writeSession(integrateConfig, integrateDoneSession);
+    recordSourceCheckoutBirth(integrateDoneSession, sourceCheckout, git);
+    saveSession(integrateConfig, integrateDoneSession);
 
     const clean = integrateParentIntoSourceCheckout(integrateDoneSession, git);
     assert(clean.status === "success", "clean integrate should succeed");
@@ -686,6 +726,50 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       "integrate refusal must not auto-abort the in-progress merge",
     );
     runGitBestEffort(git, mergeHeadSource, ["merge", "--abort"]);
+
+    const birthDriftSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-birth-drift-")));
+    initGitRepo(birthDriftSource, git, [kitchenDir]);
+    const birthDriftDishId = "20260101T000006Z-gggg";
+    const birthDriftConfig = makeConfig(birthDriftSource, kitchenDir);
+    const birthDriftDishDir = resolve(birthDriftSource, kitchenDir, "dishes", birthDriftDishId);
+    mkdirSync(birthDriftDishDir, { recursive: true });
+    const birthDriftCtx: WorktreeContext = {
+      sourceCheckout: birthDriftSource,
+      dishSessionDir: birthDriftDishDir,
+      sessionId: birthDriftDishId,
+    };
+    const birthDriftParent = ensureParentWorktree(birthDriftCtx, git);
+    writeFileSync(join(birthDriftParent.path, "birth-drift.txt"), "from parent\n");
+    runGitOrThrow(git, birthDriftParent.path, ["add", "birth-drift.txt"]);
+    runGitOrThrow(git, birthDriftParent.path, ["commit", "-m", "parent birth drift feature"]);
+
+    const birthDriftSession: SessionState = {
+      sessionId: birthDriftDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: birthDriftParent.path,
+      sourceCheckoutPath: birthDriftSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    recordSourceCheckoutBirth(birthDriftSession, birthDriftSource, git);
+    writeSession(birthDriftConfig, birthDriftSession);
+    runGitOrThrow(git, birthDriftSource, ["checkout", "-b", "drift-branch"]);
+    const drift = integrateParentIntoSourceCheckout(birthDriftSession, git);
+    assert(drift.status === "error", "integrate should refuse when source checkout branch drifted");
+    if (drift.status === "error") {
+      assert(
+        drift.message.includes("branch changed"),
+        "branch drift refusal should mention branch change",
+      );
+    }
+    assert(
+      verifySourceCheckoutBirth(birthDriftSession, birthDriftSource, git)?.includes("branch changed") === true,
+      "verifySourceCheckoutBirth should detect branch drift",
+    );
   } finally {
     for (const repo of tempRepos) {
       rmSync(repo, { recursive: true, force: true });

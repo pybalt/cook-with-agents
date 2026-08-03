@@ -16,6 +16,7 @@ import {
   ensureParentWorktree,
   ensureRecordedParentWorktree,
   mergeChildIntoParent,
+  parentBranchName,
   parentWorktreePath,
   rebaseChildOntoParentIfStale,
   removeChildWorktree,
@@ -342,6 +343,25 @@ function runRecordedParentSelfcheck(git: GitRunner): void {
       unset.path === parent.path && unset.branch === parent.branch,
       "absent recorded path should fall back to the canonical parent worktree",
     );
+
+    const staleSource = ensureRecordedParentWorktree(ctx, sourceCheckout, git);
+    assert(
+      staleSource.path === parent.path,
+      "recorded path pointing at source checkout should fall back to canonical parent",
+    );
+
+    const otherSessionId = "20260101T000000Z-eeee";
+    const wrongBranchPath = join(dishTreesRoot(dishSessionDir), "parent-alt");
+    const wrongBranch = parentBranchName(otherSessionId);
+    runGitOrThrow(git, sourceCheckout, ["branch", wrongBranch, "HEAD"]);
+    runGitOrThrow(git, sourceCheckout, ["worktree", "add", wrongBranchPath, wrongBranch]);
+    const wrongBranchResult = ensureRecordedParentWorktree(ctx, wrongBranchPath, git);
+    assert(
+      wrongBranchResult.path === parent.path && wrongBranchResult.branch === parent.branch,
+      "recorded path with unexpected branch should fall back to canonical parent",
+    );
+    runGitOrThrow(git, sourceCheckout, ["worktree", "remove", "--force", wrongBranchPath]);
+    runGitOrThrow(git, sourceCheckout, ["branch", "-D", wrongBranch]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

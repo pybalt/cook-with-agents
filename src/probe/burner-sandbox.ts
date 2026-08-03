@@ -6,11 +6,13 @@ import {
   listOrphanSandboxIds,
   removeSandboxWorktree,
   runGitOrThrow,
+  runGitBestEffort,
   type GitRunner,
   type SandboxWorktreeRef,
 } from "../kitchen/worktrees/index.js";
 import { redactSecrets } from "../kitchen/secrets.js";
 import { buildForagerBurnerPrompt } from "../prompts/prompts.js";
+import { ProviderFatalError } from "../agents/errors.js";
 import type {
   BurnerOutcome,
   BurnerVerdict,
@@ -18,6 +20,7 @@ import type {
   ProbeSessionState,
 } from "../types/probe.js";
 import type { GrillConfig, TestResult } from "../types/types.js";
+import { ProbeTransportExhaustedError } from "./probe-ports.js";
 import {
   probeDir,
   probeHarnessRelativePath,
@@ -110,6 +113,29 @@ function parseIterations(reportBody: string): number {
     return 0;
   }
   return Number.parseInt(match[1]!, 10);
+}
+
+function countSandboxCommits(
+  sandboxPath: string,
+  baseCommit: string,
+  git: GitRunner,
+): number {
+  const result = runGitBestEffort(git, sandboxPath, [
+    "rev-list",
+    "--count",
+    `${baseCommit}..HEAD`,
+  ]);
+  if (result.exitCode !== 0) {
+    return 0;
+  }
+  const parsed = Number.parseInt(result.stdout.trim(), 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function rethrowIfFatal(err: unknown): void {
+  if (err instanceof ProviderFatalError || err instanceof ProbeTransportExhaustedError) {
+    throw err;
+  }
 }
 
 function writePatchFile(
@@ -247,9 +273,23 @@ export async function runBurner(
       reportBody = foragerResult.reportBody.trim();
       proposedVerdict = parseProposedBurnerVerdict(`${foragerOutput}\n${reportBody}`) ?? "INCONCLUSIVE";
       iterations = parseIterations(reportBody);
-    } catch {
+    } catch (err) {
+      rethrowIfFatal(err);
       proposedVerdict = "INCONCLUSIVE";
       iterations = 0;
+    }
+
+    if (baseCommit) {
+      const commitCount = countSandboxCommits(sandboxRef.path, baseCommit, ports.git);
+      if (commitCount > spec.maxIterations) {
+        ports.logProbe(
+          config,
+          probe,
+          `burner ${angleId} — iteration limit exceeded (${commitCount}/${spec.maxIterations})`,
+        );
+        proposedVerdict = "INCONCLUSIVE";
+      }
+      iterations = Math.min(iterations, spec.maxIterations);
     }
 
     const experiment = ports.runArgvCommand(sandboxRef.path, focalTest);
@@ -310,16 +350,25 @@ export async function runBurner(
     return { reportBody };
   } finally {
     if (sandboxRef) {
-      removeSandboxWorktree(
-        sourceCheckout,
-        probeDirectory,
-        probe.probeId,
-        angleId,
-        ports.git,
-      );
+      let cleanupFailed = false;
+      try {
+        removeSandboxWorktree(
+          sourceCheckout,
+          probeDirectory,
+          probe.probeId,
+          angleId,
+          ports.git,
+        );
+      } catch (err) {
+        cleanupFailed = true;
+        const message = err instanceof Error ? err.message : String(err);
+        ports.logProbe(config, probe, `burner ${angleId} — sandbox cleanup failed: ${message}`);
+      }
       clearSandboxPath(probe, angleId);
       ports.saveProbe?.(config, probe);
-      ports.logProbe(config, probe, `burner ${angleId} — sandbox killed`);
+      if (!cleanupFailed) {
+        ports.logProbe(config, probe, `burner ${angleId} — sandbox killed`);
+      }
     }
   }
 }
@@ -330,14 +379,26 @@ export function reconcileOrphanSandboxes(
   ports: Pick<BurnerSandboxPorts, "git" | "logProbe">,
 ): void {
   const probeDirectory = probeDir(config, probe.probeId);
-  const liveAngleIds = (probe.angles ?? []).map((angle) => angle.id);
-  const orphanIds = listOrphanSandboxIds(probeDirectory, liveAngleIds);
+  const preserveIds = new Set<string>([
+    ...(probe.angles ?? []).map((angle) => angle.id),
+    ...Object.keys(probe.sandboxPaths ?? {}),
+  ]);
+  const orphanIds = listOrphanSandboxIds(probeDirectory, [...preserveIds]);
   const sourceCheckout = probe.sourceCheckoutPath;
 
   for (const orphanId of orphanIds) {
-    removeSandboxWorktree(sourceCheckout, probeDirectory, probe.probeId, orphanId, ports.git);
+    let cleanupFailed = false;
+    try {
+      removeSandboxWorktree(sourceCheckout, probeDirectory, probe.probeId, orphanId, ports.git);
+    } catch (err) {
+      cleanupFailed = true;
+      const message = err instanceof Error ? err.message : String(err);
+      ports.logProbe(config, probe, `burner ${orphanId} — sandbox cleanup failed: ${message}`);
+    }
     clearSandboxPath(probe, orphanId);
-    ports.logProbe(config, probe, `burner ${orphanId} — sandbox killed`);
+    if (!cleanupFailed) {
+      ports.logProbe(config, probe, `burner ${orphanId} — sandbox killed`);
+    }
   }
 }
 

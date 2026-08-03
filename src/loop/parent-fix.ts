@@ -9,6 +9,7 @@ import {
   setSessionRecovery,
   writeReview,
 } from "../kitchen/state.js";
+import { finalizeDishTerminalState } from "../kitchen/service-summary.js";
 import type { CookPort } from "./loop-ports.js";
 import { escalateTransportExhaustion } from "./transport-retry.js";
 import { runAgentPhaseCall } from "./agent-phase.js";
@@ -28,6 +29,18 @@ function extractBlockedLine(output: string): string {
     return "BLOCKED: (no reason given)";
   }
   return trimmed.split(/\r?\n/, 1)[0]!.trim();
+}
+
+function parentAuditFixIntent(
+  session: SessionState,
+): "fix-parent-audit" | "fix-on-parent" {
+  if (
+    session.recovery?.intent === "fix-parent-audit" ||
+    session.phase === "merge-audit"
+  ) {
+    return "fix-parent-audit";
+  }
+  return "fix-on-parent";
 }
 
 export async function runParentReviewFix(
@@ -111,6 +124,7 @@ export function handleParentReviewFixOutcome(
         `## Cook BLOCKED (review fix)\n\n${blockedLine}\n`,
       );
       session.phase = "failed";
+      finalizeDishTerminalState(config, session);
       saveSession(config, session);
       log(config, session, "grease fire on the line — cook yelled BLOCKED");
       return "stop";
@@ -121,8 +135,9 @@ export function handleParentReviewFixOutcome(
         "Parent review fix cancelled by shutdown",
       );
       setSessionRecovery(session, {
-        intent: "fix-on-parent",
+        intent: parentAuditFixIntent(session),
         cause: "operational",
+        stepId: session.recovery?.stepId,
         attempts: 0,
         madeProgress: false,
       });
@@ -133,17 +148,19 @@ export function handleParentReviewFixOutcome(
     case "transport-exhausted":
       forgetParentExecutorAgentId(session);
       setSessionRecovery(session, {
-        intent: "fix-on-parent",
+        intent: parentAuditFixIntent(session),
         cause: "transport",
+        stepId: session.recovery?.stepId,
         attempts: session.recovery?.attempts ?? 0,
         madeProgress: false,
       });
-      escalateTransportExhaustion(config, session, "parent review fix");
+      escalateTransportExhaustion(config, session, "parent review fix", parentAuditFixIntent(session));
       return "stop";
     case "cook-failed":
       setSessionRecovery(session, {
-        intent: "fix-on-parent",
+        intent: parentAuditFixIntent(session),
         cause: "infrastructure",
+        stepId: session.recovery?.stepId,
         attempts: 0,
         madeProgress: false,
       });

@@ -221,6 +221,10 @@ Tail `.kitchen/dishes/<id>/run.log` or `.kitchen/probes/<id>/run.log`, or use `c
 - `CURSOR_API_KEY` for agent runs with the default `cursor` provider
 - A verifiable plating command in the target repo
 
+### Dependency audit
+
+`npm audit --omit=dev` may report a low-severity advisory in `undici` pulled in by `@cursor/sdk`. There is no safe override without replacing the SDK; treat it as a known transitive dependency until the SDK updates.
+
 ---
 
 *If the chef names a step "mise en place the mutex" — feature, not bug.*

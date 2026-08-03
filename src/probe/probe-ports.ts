@@ -1,5 +1,6 @@
 import type { ArtifactWriteResult } from "./findings-format.js";
 import type { ForagerSpec, ProbeSessionState } from "../types/probe.js";
+import type { GitRunner } from "../kitchen/worktrees/index.js";
 import type { GrillConfig } from "../types/types.js";
 
 export type ForageVerdict = "DONE" | "BLOCKED";
@@ -43,6 +44,7 @@ export interface ForagerPoolPorts {
     body: string,
   ): ArtifactWriteResult;
   logProbe(config: GrillConfig, probe: ProbeSessionState, message: string): void;
+  git?: GitRunner;
 }
 
 export function parseForageVerdict(text: string): ForageVerdict | null {

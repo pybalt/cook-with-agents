@@ -45,6 +45,8 @@ function runTypesStep1Selfcheck(): void {
   assertContains(typesSource, "supervisorBackoffMaxMs?: number", "types.ts supervisor backoff");
   assertContains(typesSource, "platingCheckpoint?: PlatingCheckpoint", "types.ts SessionState platingCheckpoint");
   assertContains(typesSource, "currentStepScopeHash?: string", "types.ts SessionState currentStepScopeHash");
+  assertContains(typesSource, "runGates?: ImmutableRunGates", "types.ts SessionState runGates");
+  assertContains(typesSource, "export interface ImmutableRunGates", "types.ts ImmutableRunGates");
   assertContains(typesSource, "interface PlatingCheckpoint", "types.ts PlatingCheckpoint interface");
 
   const configSource = readRepoFile("src/config/config.ts");

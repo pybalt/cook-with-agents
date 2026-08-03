@@ -4,6 +4,8 @@ import { transportBackoffMs } from "../loop/transport-retry.js";
 import type { FailureClass } from "../agents/failure-taxonomy.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 
+export const LOCK_BUSY_BACKOFF_MS = 1000;
+
 export interface ProgressFingerprint {
   phase: SessionState["phase"];
   sliceIndex: number;
@@ -68,12 +70,16 @@ export function classifyRunnerOutcome(outcome: RunnerOutcome): FailureClass | "o
   return "ok";
 }
 
+export function isLockBusyOutcome(outcome: RunnerOutcome): boolean {
+  return outcome.kind === "throw" && outcome.error instanceof LockHeldError;
+}
+
 export function classifyWaitOutcome(
   outcome: RunnerOutcome,
   session: SessionState,
 ): FailureClass | "ok" {
-  if (outcome.kind === "throw" && outcome.error instanceof LockHeldError) {
-    return "transport";
+  if (isLockBusyOutcome(outcome)) {
+    return "ok";
   }
   const runnerClass = classifyRunnerOutcome(outcome);
   if (runnerClass !== "ok") {
@@ -178,16 +184,23 @@ export function decideAfterRunner(
   session: SessionState,
   outcome: RunnerOutcome,
 ): SupervisorDecision {
+  if (isLockBusyOutcome(outcome)) {
+    return {
+      action: "backoff",
+      backoffMs: LOCK_BUSY_BACKOFF_MS,
+    };
+  }
+
   const progress = recordSessionProgress(state, session);
   const max = maxRestartsWithoutProgress(config);
   const planMax = maxRestartsWithoutPlanProgress(config);
   const failureClass = classifyWaitOutcome(outcome, session);
 
   if (failureClass === "transport") {
-    if (progress.restartsWithoutProgress >= max) {
+    if (progress.restartsWithoutProgress > max) {
       return { action: "circuit-break", message: circuitBreakMessage(config) };
     }
-    if (progress.restartsWithoutPlanProgress >= planMax) {
+    if (progress.restartsWithoutPlanProgress > planMax) {
       return { action: "circuit-break", message: planCircuitBreakMessage(config) };
     }
     state.transportAttempt += 1;
@@ -201,11 +214,11 @@ export function decideAfterRunner(
     return { action: "fatal", message: fatalMessage(outcome, failureClass) };
   }
 
-  if (progress.restartsWithoutProgress >= max) {
+  if (progress.restartsWithoutProgress > max) {
     return { action: "circuit-break", message: circuitBreakMessage(config) };
   }
 
-  if (progress.restartsWithoutPlanProgress >= planMax) {
+  if (progress.restartsWithoutPlanProgress > planMax) {
     return { action: "circuit-break", message: planCircuitBreakMessage(config) };
   }
 

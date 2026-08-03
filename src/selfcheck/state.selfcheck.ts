@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, isAbsolute } from "node:path";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
   appendMergeAuditNotes,
@@ -21,6 +21,7 @@ import {
   sessionDir,
   dishesRoot,
   harnessRelativePath,
+  harnessArtifactPath,
   writeCurrentSessionId,
 } from "../kitchen/state.js";
 import {
@@ -72,11 +73,28 @@ const testConfig: GrillConfig = {
   apiKey: "test",
 };
 
-function touchSession(config: GrillConfig, sessionId: string, mtimeMs: number): void {
+function touchSession(
+  config: GrillConfig,
+  sessionId: string,
+  mtimeMs: number,
+  phase: SessionState["phase"] = "done",
+): void {
   const dir = sessionDir(config, sessionId);
   mkdirSync(dir, { recursive: true });
   const marker = join(dir, "session.json");
-  writeFileSync(marker, "{}");
+  writeFileSync(
+    marker,
+    JSON.stringify({
+      sessionId,
+      spec: "prune selfcheck",
+      phase,
+      iteration: 0,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
   const mtime = new Date(mtimeMs);
   utimesSync(dir, mtime, mtime);
   utimesSync(marker, mtime, mtime);
@@ -129,14 +147,26 @@ function runPruneSelfcheck(): void {
   {
     const config = makePruneConfig(1);
     try {
-      touchSession(config, OLD_ID, oldMtime);
-      touchSession(config, PROTECTED_ID, recentMtime);
+      touchSession(config, OLD_ID, oldMtime, "done");
+      touchSession(config, PROTECTED_ID, recentMtime, "done");
       const deleted = pruneSessions(config, PROTECTED_ID);
       assert(deleted.includes(OLD_ID), "over-limit prune should delete oldest unprotected session");
       assert(!deleted.includes(PROTECTED_ID), "over-limit prune should keep protected session");
       assert(existsSync(sessionDir(config, PROTECTED_ID)), "protected session directory should remain");
       assert(!existsSync(sessionDir(config, OLD_ID)), "older unprotected session directory should be removed");
       assert(listSessions(config).length === 1, "only protected session should remain");
+    } finally {
+      rmSync(resolve(config.cwd, config.kitchenDir), { recursive: true, force: true });
+      rmSync(config.cwd, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const config = makePruneConfig(10);
+    try {
+      touchSession(config, OLD_ID, oldMtime, "implement");
+      pruneSessions(config);
+      assert(existsSync(sessionDir(config, OLD_ID)), "non-terminal session should not be TTL-pruned");
     } finally {
       rmSync(resolve(config.cwd, config.kitchenDir), { recursive: true, force: true });
       rmSync(config.cwd, { recursive: true, force: true });
@@ -168,6 +198,16 @@ function runStateSelfcheck(): void {
     harnessRelativePath(testConfig, SAFE_ID, "PLAN.md") ===
       `.kitchen/dishes/${SAFE_ID}/PLAN.md`,
     "harnessRelativePath should use dishes layout",
+  );
+
+  assert(
+    harnessArtifactPath(testConfig, SAFE_ID, "PLAN.md") ===
+      pathFor(testConfig, SAFE_ID, "PLAN.md"),
+    "harnessArtifactPath should resolve absolute session artifact path",
+  );
+  assert(
+    isAbsolute(harnessArtifactPath(testConfig, SAFE_ID, "PLAN.md")),
+    "harnessArtifactPath should be absolute",
   );
 
   const legacySessionDir = mkdtempSync(join(tmpdir(), "grill-legacy-session-"));

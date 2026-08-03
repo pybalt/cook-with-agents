@@ -7,6 +7,8 @@ import {
   enforceArtifactCaps,
   formatBlockedAnglesBlock,
   formatBurnerVerdictsBlock,
+  validateAngleReportBody,
+  validateFindingsBody,
   writeAngleReport,
   writeFindings,
 } from "../probe/findings-format.js";
@@ -58,6 +60,25 @@ function runFindingsFormatSelfcheck(): void {
   const source = readFileSync(resolve(process.cwd(), "src/probe/findings-format.ts"), "utf8");
   assert(!source.includes("../loop/"), "findings-format must not import from src/loop/");
   assert(ARTIFACT_CAPS.findings.maxLines === 120, "FINDINGS cap must be 120 lines");
+  assert(ARTIFACT_CAPS.findings.maxBytes > 0, "FINDINGS cap must include maxBytes");
+
+  assert(validateAngleReportBody("", "codebase") === "empty angle report", "empty report rejected");
+  assert(
+    validateAngleReportBody("# x\nverdict: ok\nconfidence: high\n", "codebase") === null,
+    "valid codebase report accepted",
+  );
+  assert(
+    validateAngleReportBody("# x\nverdict: ok\n", "codebase") === "missing confidence",
+    "missing confidence rejected",
+  );
+  assert(
+    validateFindingsBody("# FINDINGS: id\nconfidence: high\n## verdict\nx\n## evidence\n- y\n") === null,
+    "valid findings accepted",
+  );
+  assert(
+    validateFindingsBody("# FINDINGS: id\nconfidence: high\n") === "missing verdict section",
+    "incomplete findings rejected",
+  );
 
   const fencedBody = ["before", "```", "secret code", "```", "after"].join("\n");
   const fenced = enforceArtifactCaps(fencedBody, ARTIFACT_CAPS.angleReport);
@@ -75,6 +96,7 @@ function runFindingsFormatSelfcheck(): void {
     "truncation marker must be last line with correct count",
   );
   assert(truncated.truncatedLines === 181, "truncatedLines metadata");
+  assert(truncated.truncatedBytes === 0, "line-only truncation should not set truncatedBytes");
   for (const line of truncatedLines.slice(0, -1)) {
     assert(/^line \d+$/.test(line), "truncation must not split lines");
   }

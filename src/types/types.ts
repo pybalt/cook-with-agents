@@ -15,6 +15,17 @@ export type PlatingCourseSpec =
   | { kind: "command"; command: string }
   | { kind: "taster"; brief: string; label?: string };
 
+export interface ImmutableRunGates {
+  chef: ModelConfig;
+  cook: ModelConfig;
+  taster?: ModelConfig;
+  testCommand: string;
+  testCommands: string[];
+  platingCourses: PlatingCourseSpec[];
+  maxParallelSteps: number;
+  maxFixAttemptsPerSlice: number;
+}
+
 export interface GrillConfig {
   chef: ModelConfig;
   cook: ModelConfig;
@@ -32,6 +43,7 @@ export interface GrillConfig {
   maxBurners?: number;
   maxBurnerIterations?: number;
   maxTransportRetries: number;
+  agentDeadlineMs?: number;
   maxSupervisorRestartsWithoutProgress?: number;
   maxSupervisorRestartsWithoutPlanProgress?: number;
   supervisorBackoffMaxMs?: number;
@@ -108,6 +120,7 @@ export interface SessionState {
   mergedRankStepIds?: string[];
   currentRankId?: string;
   currentRankStepIds?: string[];
+  preWaveParentSha?: string;
   mergeAuditNotes?: string;
   recoveryNotes?: string;
   recovery?: RecoveryState;
@@ -121,6 +134,7 @@ export interface SessionState {
   updatedAt: string;
   lastVerdict?: Verdict;
   lastTestExitCode?: number;
+  runGates?: ImmutableRunGates;
   usage?: SessionUsage;
 }
 

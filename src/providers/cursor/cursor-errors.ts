@@ -63,6 +63,45 @@ export function toRecoverableSessionError(err: unknown): RecoverableSessionError
   return new RecoverableSessionError(message);
 }
 
+type AgentRunResultLike = {
+  status?: string;
+  result?: string | null;
+  id?: string;
+  error?: { message?: string; code?: string | number } | string;
+};
+
+export function formatAgentRunFailure(
+  role: string,
+  result: AgentRunResultLike,
+  reason?: string,
+): string {
+  const parts: string[] = [`${role} run failed`];
+  if (reason) {
+    parts.push(reason);
+  }
+  if (result.status) {
+    parts.push(`status=${result.status}`);
+  }
+  if (result.id) {
+    parts.push(`id=${result.id}`);
+  }
+  if (result.result) {
+    parts.push(result.result);
+  }
+  const errorDetail = result.error;
+  if (typeof errorDetail === "string" && errorDetail) {
+    parts.push(errorDetail);
+  } else if (errorDetail && typeof errorDetail === "object") {
+    if (errorDetail.message) {
+      parts.push(errorDetail.message);
+    }
+    if (errorDetail.code !== undefined) {
+      parts.push(`code=${String(errorDetail.code)}`);
+    }
+  }
+  return parts.join(": ");
+}
+
 export function toProviderStartupFatalError(err: unknown, role: string): Error {
   if (err instanceof ProviderFatalError) return err;
   if (err instanceof CursorAgentError) {

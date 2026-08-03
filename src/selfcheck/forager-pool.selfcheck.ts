@@ -87,7 +87,7 @@ async function runConcurrencySelfcheck(): Promise<void> {
       active -= 1;
       return {
         output: "FORAGE: DONE",
-        reportBody: "# angle\nverdict: ok\n",
+        reportBody: "# angle\nverdict: ok\nconfidence: high\n",
       };
     },
     async runBurner(): Promise<BurnerRunResult> {
@@ -100,6 +100,7 @@ async function runConcurrencySelfcheck(): Promise<void> {
         body: "report",
         strippedFencedBlocks: 0,
         truncatedLines: 0,
+        truncatedBytes: 0,
       };
     },
     logProbe() {},
@@ -129,7 +130,7 @@ async function runThrowIsolationSelfcheck(): Promise<void> {
       }
       return {
         output: "FORAGE: DONE",
-        reportBody: `# ${input.spec.id}\nverdict: ok\n`,
+        reportBody: `# ${input.spec.id}\nverdict: ok\nconfidence: high\n`,
       };
     },
     async runBurner(): Promise<BurnerRunResult> {
@@ -142,6 +143,7 @@ async function runThrowIsolationSelfcheck(): Promise<void> {
         body: "report",
         strippedFencedBlocks: 0,
         truncatedLines: 0,
+        truncatedBytes: 0,
       };
     },
     logProbe() {},
@@ -180,6 +182,7 @@ async function runMissingVerdictSelfcheck(): Promise<void> {
         body: "report",
         strippedFencedBlocks: 0,
         truncatedLines: 0,
+        truncatedBytes: 0,
       };
     },
     logProbe() {},
@@ -214,7 +217,7 @@ async function runBurnerDelegationSelfcheck(): Promise<void> {
     async runBurner(input): Promise<BurnerRunResult> {
       burnerCalls += 1;
       assert(input.spec.id === "burner-1", "burner port should receive burner spec");
-      return { reportBody: "# burner-1 [burner]\nhypothesis: h\n" };
+      return { reportBody: "# burner-1 [burner]\nhypothesis: h\nproposed: CONFIRMED\niterations: 1\n" };
     },
     writeAngleReport(): ArtifactWriteResult {
       writeCalls += 1;
@@ -223,6 +226,7 @@ async function runBurnerDelegationSelfcheck(): Promise<void> {
         body: "report",
         strippedFencedBlocks: 0,
         truncatedLines: 0,
+        truncatedBytes: 0,
       };
     },
     logProbe() {},

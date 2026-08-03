@@ -124,7 +124,7 @@ function runLoopSdkImportBoundary(): void {
 
 async function runMergeAuditStubSelfcheck(): Promise<void> {
   const child = await stubChildMergeAudit("alpha");
-  const parent = await stubParentMergeAudit("alpha");
+  const parent = await stubParentMergeAudit(["alpha"]);
   assert(parseMergeVerdict(mergeAuditOutput(child) ?? "") === "PASS", "child stub should parse MERGE: PASS");
   assert(parseMergeVerdict(mergeAuditOutput(parent) ?? "") === "PASS", "parent stub should parse MERGE: PASS");
   assert(

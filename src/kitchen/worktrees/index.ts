@@ -26,6 +26,7 @@ export {
   assertSafeStepId,
   childBranchName,
   worktreePathHoldingBranch,
+  worktreeBranchAtPath,
   childWorktreePath,
   dishTreesRoot,
   ensureTreesRootDir,
@@ -35,8 +36,12 @@ export {
   worktreeHasGitMarker,
 } from "./paths.js";
 export {
+  assertRealPathInside,
   dishLayout,
   probeLayout,
+  realpathIsInside,
+  resolveRealPath,
+  safeRemoveDirectory,
   type SessionWorktreeLayout,
 } from "./layout.js";
 export {
@@ -45,6 +50,7 @@ export {
   ensureSandboxWorktree,
   listOrphanSandboxIds,
   removeSandboxWorktree,
+  type EnsureSandboxOptions,
   type SandboxWorktreeRef,
 } from "./probe-lifecycle.js";
 export {

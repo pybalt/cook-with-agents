@@ -1,4 +1,5 @@
 import {
+  spawn,
   spawnSync,
   type SpawnSyncOptionsWithStringEncoding,
   type SpawnSyncReturns,
@@ -6,26 +7,52 @@ import {
 
 export const COMMAND_TIMEOUT_MS = 600_000;
 
-function quoteCmdArg(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`;
+export function escapeCmdMeta(value: string): string {
+  return value.replace(/%/g, "%%").replace(/!/g, "^^!");
 }
 
-function buildCmdShimCommandLine(command: string, args: string[]): string {
-  return `"${[command, ...args].map(quoteCmdArg).join(" ")}"`;
+function quoteCmdArg(value: string): string {
+  return `"${escapeCmdMeta(value).replace(/"/g, '""')}"`;
+}
+
+function buildCmdShimArgv(command: string, args: string[]): string[] {
+  const segments = [command, ...args].map(quoteCmdArg);
+  return ["/d", "/s", "/c", segments.join(" ")];
 }
 
 function isTimeoutError(error: Error | undefined): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
 }
 
-function killProcessTree(pid: number): void {
+export function killProcessTree(pid: number | undefined): void {
+  if (pid == null || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+    } catch {
+    }
+    return;
+  }
   try {
-    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+    process.kill(-pid, "SIGKILL");
   } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+    }
   }
 }
 
-export function spawnCommandSync(
+function finalizeTimedOutResult(
+  result: SpawnSyncReturns<string>,
+): SpawnSyncReturns<string> {
+  if (isTimeoutError(result.error)) {
+    killProcessTree(result.pid);
+  }
+  return result;
+}
+
+function runSpawnSync(
   command: string,
   args: string[],
   options: SpawnSyncOptionsWithStringEncoding,
@@ -35,21 +62,108 @@ export function spawnCommandSync(
     shell: false as const,
     timeout: options.timeout ?? COMMAND_TIMEOUT_MS,
   };
-  const result = spawnSync(command, args, opts);
+  return finalizeTimedOutResult(spawnSync(command, args, opts));
+}
+
+export function spawnCommandSync(
+  command: string,
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+): SpawnSyncReturns<string> {
+  const direct = runSpawnSync(command, args, options);
+  if (process.platform !== "win32" || !direct.error) {
+    return direct;
+  }
+  const code = (direct.error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" || (code === "EINVAL" && /\.(cmd|bat)$/i.test(command))) {
+    return runSpawnSync("cmd", buildCmdShimArgv(command, args), options);
+  }
+  return direct;
+}
+
+export async function spawnCommand(
+  command: string,
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+): Promise<SpawnSyncReturns<string>> {
+  const timeoutMs = options.timeout ?? COMMAND_TIMEOUT_MS;
+  const stdio = options.stdio ?? ["ignore", "pipe", "pipe"];
+
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      ...options,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio,
+    });
+    let stdout = "";
+    let stderr = "";
+    if (child.stdout) {
+      child.stdout.on("data", (chunk: Buffer | string) => {
+        stdout += String(chunk);
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk: Buffer | string) => {
+        stderr += String(chunk);
+      });
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child.pid);
+    }, timeoutMs);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({
+        pid: child.pid ?? 0,
+        output: [null, stdout, stderr],
+        stdout,
+        stderr,
+        status: null,
+        signal: null,
+        error,
+      });
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        resolve({
+          pid: child.pid ?? 0,
+          output: [null, stdout, stderr],
+          stdout,
+          stderr,
+          status: null,
+          signal: signal ?? "SIGTERM",
+          error: Object.assign(new Error("spawn ETIMEDOUT"), { code: "ETIMEDOUT" }),
+        });
+        return;
+      }
+      resolve({
+        pid: child.pid ?? 0,
+        output: [null, stdout, stderr],
+        stdout,
+        stderr,
+        status,
+        signal,
+        error: undefined,
+      });
+    });
+  });
+}
+
+export async function spawnCommandWithShim(
+  command: string,
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+): Promise<SpawnSyncReturns<string>> {
+  let result = await spawnCommand(command, args, options);
   if (process.platform !== "win32" || !result.error) {
     return result;
   }
   const code = (result.error as NodeJS.ErrnoException).code;
   if (code === "ENOENT" || (code === "EINVAL" && /\.(cmd|bat)$/i.test(command))) {
-    const shimResult = spawnSync(
-      "cmd",
-      ["/d", "/s", "/c", buildCmdShimCommandLine(command, args)],
-      { ...opts, windowsVerbatimArguments: true },
-    );
-    if (isTimeoutError(shimResult.error)) {
-      killProcessTree(shimResult.pid);
-    }
-    return shimResult;
+    result = await spawnCommand("cmd", buildCmdShimArgv(command, args), options);
   }
   return result;
 }

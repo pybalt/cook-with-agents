@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ProviderFatalError } from "../agents/errors.js";
 import { initSession } from "../kitchen/state.js";
 import { createChefMergeAuditPorts } from "../loop/merge-audit.js";
-import { parseMergeVerdict } from "../loop/merge-audit-stub.js";
+import { parseMergeVerdict, stubParentMergeAudit } from "../loop/merge-audit-stub.js";
 import type { GrillConfig } from "../types/types.js";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -41,6 +41,12 @@ function runMergeAuditVerdictSelfcheck(): void {
   assert(parseMergeVerdict("MERGE: MAYBE") === null, "unknown token must not parse as PASS");
 }
 
+async function runParentStubWaveSelfcheck(): Promise<void> {
+  const parentWave = await stubParentMergeAudit(["left", "right"]);
+  assert(parentWave.status === "verdict", "parent stub should return verdict");
+  assert(parentWave.output.includes("left, right"), "parent stub should list all wave step ids");
+}
+
 async function runMergeAuditFatalSelfcheck(): Promise<void> {
   const cwd = mkdtempSync(join(tmpdir(), "cook-merge-audit-fatal-"));
   try {
@@ -72,5 +78,6 @@ async function runMergeAuditFatalSelfcheck(): Promise<void> {
 }
 
 runMergeAuditVerdictSelfcheck();
+await runParentStubWaveSelfcheck();
 await runMergeAuditFatalSelfcheck();
 console.log("merge-audit-verdict selfcheck passed");

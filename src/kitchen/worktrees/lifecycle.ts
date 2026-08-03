@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   createProcessGitRunner,
@@ -6,16 +6,19 @@ import {
   runGitOrThrow,
   type GitRunner,
 } from "./git-runner.js";
+import { safeRemoveDirectory } from "./layout.js";
 import {
   assertPathInsideDishSession,
   childBranchName,
   childWorktreePath,
+  dishTreesRoot,
   ensureTreesRootDir,
   isPathInsideDishSession,
   isRegisteredWorktreePath,
   normalizeForCompare,
   parentBranchName,
   parentWorktreePath,
+  worktreeBranchAtPath,
   worktreeHasGitMarker,
   worktreePathHoldingBranch,
 } from "./paths.js";
@@ -28,6 +31,7 @@ import type {
 import { commitWorktreeIfDirty } from "./child-commit.js";
 import {
   WorktreeBranchHeldError,
+  WorktreeGitCommandError,
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
   WorktreeRebaseConflictError,
@@ -49,26 +53,36 @@ function pruneWorktrees(git: GitRunner, sourceCheckout: string): void {
   runGitBestEffort(git, sourceCheckout, ["worktree", "prune"]);
 }
 
-function removeDirectoryIfPresent(path: string): void {
-  if (!existsSync(path)) {
-    return;
-  }
-  rmSync(path, { recursive: true, force: true });
+function removeDirectoryIfPresent(containmentRoot: string, path: string): void {
+  safeRemoveDirectory(containmentRoot, path);
 }
 
 function removeRegisteredWorktree(
   git: GitRunner,
   sourceCheckout: string,
+  containmentRoot: string,
   worktreePath: string,
 ): void {
   const listed = listWorktrees(git, sourceCheckout);
   if (!isRegisteredWorktreePath(listed, worktreePath)) {
-    removeDirectoryIfPresent(worktreePath);
+    removeDirectoryIfPresent(containmentRoot, worktreePath);
     pruneWorktrees(git, sourceCheckout);
     return;
   }
-  runGitBestEffort(git, sourceCheckout, ["worktree", "remove", "--force", worktreePath]);
-  removeDirectoryIfPresent(worktreePath);
+  const removeResult = runGitBestEffort(git, sourceCheckout, [
+    "worktree",
+    "remove",
+    "--force",
+    worktreePath,
+  ]);
+  if (removeResult.exitCode !== 0) {
+    throw new WorktreeGitCommandError(
+      "worktree remove --force",
+      removeResult.exitCode,
+      removeResult.stderr.trim() || "git worktree remove failed",
+    );
+  }
+  removeDirectoryIfPresent(containmentRoot, worktreePath);
   pruneWorktrees(git, sourceCheckout);
 }
 
@@ -88,12 +102,13 @@ function isWorktreeUsable(
 function healStaleWorktreeRegistration(
   git: GitRunner,
   sourceCheckout: string,
+  containmentRoot: string,
   worktreePath: string,
 ): void {
   if (isWorktreeUsable(git, sourceCheckout, worktreePath)) {
     return;
   }
-  removeRegisteredWorktree(git, sourceCheckout, worktreePath);
+  removeRegisteredWorktree(git, sourceCheckout, containmentRoot, worktreePath);
 }
 
 function releaseBranchHolderOrThrow(
@@ -108,7 +123,7 @@ function releaseBranchHolderOrThrow(
     return;
   }
   if (isPathInsideDishSession(dishSessionDir, holder)) {
-    removeRegisteredWorktree(git, sourceCheckout, holder);
+    removeRegisteredWorktree(git, sourceCheckout, dishSessionDir, holder);
     return;
   }
   throw new WorktreeBranchHeldError(branch, holder, sourceCheckout);
@@ -176,10 +191,34 @@ export function ensureParentWorktree(
     return { path, branch };
   }
 
-  healStaleWorktreeRegistration(git, resolved.sourceCheckout, path);
+  healStaleWorktreeRegistration(git, resolved.sourceCheckout, resolved.dishSessionDir, path);
   addWorktreeFromBranch(git, resolved.sourceCheckout, resolved.dishSessionDir, path, branch);
 
   return { path, branch };
+}
+
+function isRecordedParentPathValid(
+  git: GitRunner,
+  ctx: WorktreeContext,
+  recordedPath: string,
+  expectedBranch: string,
+): boolean {
+  const candidate = resolve(recordedPath);
+  if (normalizeForCompare(candidate) === normalizeForCompare(ctx.sourceCheckout)) {
+    return false;
+  }
+  if (!isPathInsideDishSession(ctx.dishSessionDir, candidate)) {
+    return false;
+  }
+  const treesRoot = dishTreesRoot(ctx.dishSessionDir);
+  if (!isPathInsideDishSession(ctx.dishSessionDir, treesRoot)) {
+    return false;
+  }
+  if (!isWorktreeUsable(git, ctx.sourceCheckout, candidate)) {
+    return false;
+  }
+  const branchAtPath = worktreeBranchAtPath(listWorktrees(git, ctx.sourceCheckout), candidate);
+  return branchAtPath === expectedBranch;
 }
 
 export function ensureRecordedParentWorktree(
@@ -188,11 +227,9 @@ export function ensureRecordedParentWorktree(
   git: GitRunner = createProcessGitRunner(),
 ): ParentWorktreeRef {
   const resolved = resolveContext(ctx);
-  if (recordedPath) {
-    const candidate = resolve(recordedPath);
-    if (isWorktreeUsable(git, resolved.sourceCheckout, candidate)) {
-      return { path: candidate, branch: parentBranchName(resolved.sessionId) };
-    }
+  const expectedBranch = parentBranchName(resolved.sessionId);
+  if (recordedPath && isRecordedParentPathValid(git, resolved, recordedPath, expectedBranch)) {
+    return { path: resolve(recordedPath), branch: expectedBranch };
   }
   return ensureParentWorktree(resolved, git);
 }
@@ -257,7 +294,7 @@ export function ensureChildWorktree(
     return { stepId, path, branch };
   }
 
-  healStaleWorktreeRegistration(git, resolved.sourceCheckout, path);
+  healStaleWorktreeRegistration(git, resolved.sourceCheckout, resolved.dishSessionDir, path);
 
   const branchExists =
     runGitBestEffort(git, resolved.sourceCheckout, ["show-ref", "--verify", `refs/heads/${branch}`])
@@ -319,7 +356,7 @@ export function removeChildWorktree(
   const path = childWorktreePath(resolved.dishSessionDir, stepId);
   const branch = childBranchName(resolved.sessionId, stepId);
 
-  removeRegisteredWorktree(git, resolved.sourceCheckout, path);
+  removeRegisteredWorktree(git, resolved.sourceCheckout, resolved.dishSessionDir, path);
   deleteBranchBestEffort(git, resolved.sourceCheckout, branch);
 }
 

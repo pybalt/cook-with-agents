@@ -7,6 +7,7 @@ import {
   acquireHarnessLock,
   LockCorruptError,
   LockHeldError,
+  LockLostError,
   STALE_HEARTBEAT_MS,
 } from "../kitchen/lock.js";
 
@@ -95,6 +96,15 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function assertThrowsLockLost(fn: () => void, label: string): void {
+  try {
+    fn();
+    throw new Error(`lock selfcheck failed: expected LockLostError for ${label}`);
+  } catch (err) {
+    assert(err instanceof LockLostError, `${label} should throw LockLostError`);
+  }
+}
+
 function runLockSelfcheck(): void {
   const cwd = mkdtempSync(join(tmpdir(), "grill-lock-selfcheck-"));
   const config = makeConfig(cwd);
@@ -114,7 +124,7 @@ function runLockSelfcheck(): void {
     assert(acquiredV2.ownerToken === lock.ownerToken, "lock should expose matching ownerToken");
     lock.release();
     assert(!existsSync(lockPath(config)), "release should remove kitchen.lock");
-    assert(lock.heartbeat() === false, "heartbeat after release should report failure");
+    assertThrowsLockLost(() => lock.heartbeat(), "heartbeat after release");
     assert(!existsSync(lockPath(config)), "heartbeat after release should be a no-op");
 
     const stalePid = deadChildPid();
@@ -136,9 +146,8 @@ function runLockSelfcheck(): void {
     const staleContents = readV2Lock(livePath)!;
     staleContents.heartbeatAt = staleHeartbeatIso;
     writeFileSync(livePath, `${JSON.stringify(staleContents)}\n`);
-    const heartbeatOk = liveLock.heartbeat();
+    liveLock.heartbeat();
     const afterHeartbeat = readV2Lock(livePath)!.heartbeatAt;
-    assert(heartbeatOk === true, "matching ownerToken heartbeat should report success");
     assert(
       afterHeartbeat !== staleHeartbeatIso,
       "matching ownerToken heartbeat should update heartbeatAt",
@@ -151,12 +160,8 @@ function runLockSelfcheck(): void {
     const wrongTokenContents = readV2Lock(livePath)!;
     wrongTokenContents.ownerToken = "wrong-owner-token";
     writeFileSync(livePath, `${JSON.stringify(wrongTokenContents)}\n`);
-    const wrongTokenHeartbeatOk = liveLock.heartbeat();
+    assertThrowsLockLost(() => liveLock.heartbeat(), "wrong ownerToken heartbeat");
     const afterWrongHeartbeat = readV2Lock(livePath)!.heartbeatAt;
-    assert(
-      wrongTokenHeartbeatOk === false,
-      "wrong ownerToken heartbeat should report failure",
-    );
     assert(
       afterWrongHeartbeat === wrongTokenContents.heartbeatAt,
       "wrong ownerToken heartbeat should not mutate lock",
@@ -179,12 +184,13 @@ function runLockSelfcheck(): void {
       const lockPath = process.argv[2];
       const staleAt = process.argv[3];
       process.on("SIGTERM", () => {});
+      const startedAt = new Date().toISOString();
       const contents = {
         version: 2,
         ownerToken: "holder-token",
         pid: process.pid,
         cwd: process.cwd(),
-        startedAt: staleAt,
+        startedAt,
         heartbeatAt: staleAt,
       };
       fs.writeFileSync(lockPath, JSON.stringify(contents) + "\\n");
@@ -327,6 +333,12 @@ function runLockSelfcheck(): void {
     assert(
       corruptErr.message === "kitchen.lock is corrupt and may be held by a live process",
       "corrupt lock message should describe fail-closed case",
+    );
+
+    const lostErr = new LockLostError();
+    assert(
+      lostErr.message === "kitchen.lock ownership lost — stop mutating state immediately",
+      "lock lost message should instruct callers to stop mutating state",
     );
   } finally {
     for (const holder of spawnedHolders) {

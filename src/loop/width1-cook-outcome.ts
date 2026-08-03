@@ -7,6 +7,7 @@ import {
   log,
   readPlanMarkdown,
   saveSession,
+  sessionHasAcceptedRankWork,
   setSessionRecovery,
   writeReview,
 } from "../kitchen/state.js";
@@ -77,10 +78,24 @@ export function handleWidth1CookOutcome(
       return "stop";
     case "no-ready-step":
       if (planFullyCooked(config, session)) {
-        session.phase = "done";
-        finalizeDishTerminalState(config, session);
-        log(config, session, "plan complete — finishing service");
-        return "stop";
+        if (!sessionHasAcceptedRankWork(session)) {
+          appendRecoveryNotes(
+            session,
+            "Plan is fully checked but no rank work was executed — chef replan required",
+          );
+          setSessionRecovery(session, {
+            intent: "replan",
+            cause: "operational",
+            attempts: 0,
+            madeProgress: false,
+          });
+          session.phase = "recovery";
+          saveSession(config, session);
+          log(config, session, "all-[x] plan without executed work — recovery replan");
+          return "stop";
+        }
+        log(config, session, "plan complete — proceeding to plating");
+        return "continue";
       }
       session.phase = "failed";
       finalizeDishTerminalState(config, session);

@@ -90,8 +90,9 @@ function runPromptsPlatingSelfcheck(): void {
     "parent merge-audit prompt must define rollback verdict",
   );
   assert(
-    chefMergeAuditParentPrompt.includes("{{stepId}}"),
-    "parent merge-audit prompt must include step id",
+    chefMergeAuditParentPrompt.includes("{{stepIds}}") &&
+      chefMergeAuditParentPrompt.includes("Combined coherence"),
+    "parent merge-audit prompt must include wave step ids and combined coherence",
   );
   assert(
     chefMergeAuditParentPrompt.includes("{{parentWorktreePath}}") &&

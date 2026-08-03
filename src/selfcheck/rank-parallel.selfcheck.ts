@@ -652,6 +652,125 @@ function fixParentWaveMergeAudit(): MergeAuditPorts {
   };
 }
 
+function rollbackParentWaveMergeAudit(): MergeAuditPorts {
+  return {
+    runChildMergeAudit: stubChildMergeAudit,
+    runParentMergeAudit: async () =>
+      mergeAuditVerdictResult("ROLLBACK_RANK", "parent", "rollback parent wave\nMERGE: ROLLBACK_RANK"),
+  };
+}
+
+async function runPartialWaveParentRollbackSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
+      },
+      mergeAudit: rollbackParentWaveMergeAudit(),
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const parent = ensureParentWorktree(ctx, git);
+    const preWaveHead = runGitOrThrow(git, parent.path, ["rev-parse", "HEAD"]).stdout.trim();
+    const left = ensureChildWorktree(ctx, "left", git);
+    const right = ensureChildWorktree(ctx, "right", git);
+    writeFileSync(join(left.path, "left.txt"), "left\n");
+    runGitOrThrow(git, left.path, ["add", "-A"]);
+    runGitOrThrow(git, left.path, ["commit", "-m", "left work"]);
+    writeFileSync(join(right.path, "right.txt"), "right\n");
+    runGitOrThrow(git, right.path, ["add", "-A"]);
+    runGitOrThrow(git, right.path, ["commit", "-m", "right work"]);
+    session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left", "right"];
+    setCurrentRankStepIds(session, ["left", "right"]);
+    saveSession(config, session);
+
+    const mergeOutcome = await runWaveMergeChain(
+      sourceCheckout,
+      config,
+      session,
+      ["left", "right"],
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-rollback",
+      `parent ROLLBACK_RANK: expected audit-rollback, got ${mergeOutcome.type}`,
+    );
+    const postRollbackHead = runGitOrThrow(git, parent.path, ["rev-parse", "HEAD"]).stdout.trim();
+    assert(
+      postRollbackHead === preWaveHead,
+      "parent ROLLBACK_RANK: parent branch must reset to pre-wave HEAD",
+    );
+    assert(
+      !existsSync(join(parent.path, "left.txt")) && !existsSync(join(parent.path, "right.txt")),
+      "parent ROLLBACK_RANK: merged wave files must be removed from parent",
+    );
+    assert(
+      session.childWorktreePaths?.left === undefined &&
+        session.childWorktreePaths?.right === undefined,
+      "parent ROLLBACK_RANK: child paths should be cleared",
+    );
+    assert(session.currentRankId === undefined, "parent ROLLBACK_RANK: should clear currentRankId");
+  });
+}
+
+async function runPartialWaveParentWaveStepIdsSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    let parentAuditStepIds: readonly string[] = [];
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
+      },
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: async (stepIds) => {
+          parentAuditStepIds = stepIds;
+          return stubParentMergeAudit(stepIds);
+        },
+      },
+    };
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const left = ensureChildWorktree(ctx, "left", git);
+    const right = ensureChildWorktree(ctx, "right", git);
+    writeFileSync(join(left.path, "left.txt"), "left\n");
+    runGitOrThrow(git, left.path, ["add", "-A"]);
+    runGitOrThrow(git, left.path, ["commit", "-m", "left work"]);
+    writeFileSync(join(right.path, "right.txt"), "right\n");
+    runGitOrThrow(git, right.path, ["add", "-A"]);
+    runGitOrThrow(git, right.path, ["commit", "-m", "right work"]);
+    session.childWorktreePaths = { left: left.path, right: right.path };
+    session.cookedRankStepIds = ["left", "right"];
+    setCurrentRankStepIds(session, ["left", "right"]);
+    saveSession(config, session);
+
+    const mergeOutcome = await runWaveMergeChain(
+      sourceCheckout,
+      config,
+      session,
+      ["left", "right"],
+      deps,
+    );
+    assert(mergeOutcome.type === "merged", `parent audit wave ids: expected merged, got ${mergeOutcome.type}`);
+    assert(
+      parentAuditStepIds.join(",") === "left,right",
+      `parent audit must receive full wave step ids, got [${parentAuditStepIds.join(", ")}]`,
+    );
+  });
+}
+
 async function runPartialWaveChildFixSelfcheck(): Promise<void> {
   await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
     const deps: RankParallelDeps = {
@@ -887,8 +1006,16 @@ async function runPartialWaveRollbackSelfcheck(): Promise<void> {
 
     openDishParentWorktree(sourceCheckout, config, session, deps);
     const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const parent = ensureParentWorktree(ctx, git);
+    const preWaveHead = runGitOrThrow(git, parent.path, ["rev-parse", "HEAD"]).stdout.trim();
     const left = ensureChildWorktree(ctx, "left", git);
     const right = ensureChildWorktree(ctx, "right", git);
+    writeFileSync(join(left.path, "left.txt"), "left\n");
+    runGitOrThrow(git, left.path, ["add", "-A"]);
+    runGitOrThrow(git, left.path, ["commit", "-m", "left work"]);
+    writeFileSync(join(right.path, "right.txt"), "right\n");
+    runGitOrThrow(git, right.path, ["add", "-A"]);
+    runGitOrThrow(git, right.path, ["commit", "-m", "right work"]);
     session.childWorktreePaths = { left: left.path, right: right.path };
     session.cookedRankStepIds = ["left", "right"];
     setCurrentRankStepIds(session, ["left", "right"]);
@@ -904,6 +1031,15 @@ async function runPartialWaveRollbackSelfcheck(): Promise<void> {
     assert(
       mergeOutcome.type === "audit-rollback",
       `ROLLBACK_RANK: expected audit-rollback, got ${mergeOutcome.type}`,
+    );
+    const postRollbackHead = runGitOrThrow(git, parent.path, ["rev-parse", "HEAD"]).stdout.trim();
+    assert(
+      postRollbackHead === preWaveHead,
+      "ROLLBACK_RANK: parent branch must reset to pre-wave HEAD after partial child merge",
+    );
+    assert(
+      !existsSync(join(parent.path, "left.txt")),
+      "ROLLBACK_RANK: merged left work must be removed from parent",
     );
     assert(
       session.childWorktreePaths?.left === undefined,
@@ -1918,6 +2054,8 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runPartialWaveChildFixSelfcheck();
   await runPartialWaveFixPlateCompletionSelfcheck();
   await runPartialWaveRollbackSelfcheck();
+  await runPartialWaveParentRollbackSelfcheck();
+  await runPartialWaveParentWaveStepIdsSelfcheck();
   await runPartialWaveParentFixSelfcheck();
   await runParentFixRecoveryReimplementSelfcheck();
   await runSameIterationSiblingMergeSelfcheck();

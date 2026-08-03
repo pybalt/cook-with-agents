@@ -8,7 +8,7 @@ export type MergeAuditResult =
 export interface MergeAuditPorts {
   runChildMergeAudit(stepId: string): Promise<MergeAuditResult>;
   runParentMergeAudit(
-    stepId: string,
+    stepIds: readonly string[],
     childWorktreePaths?: Record<string, string>,
   ): Promise<MergeAuditResult>;
 }
@@ -59,11 +59,12 @@ export function stubChildMergeAudit(stepId: string): Promise<MergeAuditResult> {
   });
 }
 
-export function stubParentMergeAudit(stepId: string): Promise<MergeAuditResult> {
+export function stubParentMergeAudit(stepIds: readonly string[]): Promise<MergeAuditResult> {
+  const label = stepIds.join(", ");
   return Promise.resolve({
     status: "verdict",
     verdict: "PASS",
-    output: `## Parent merge audit (stub)\n\nStep: ${stepId}\n\nMERGE: PASS`,
+    output: `## Parent merge audit (stub)\n\nSteps: ${label}\n\nMERGE: PASS`,
     scope: "parent",
   });
 }

@@ -37,6 +37,8 @@ import {
   formatCandidateRecoveryNote,
   dishTreesRoot,
   worktreeHasGitMarker,
+  createProcessGitRunner,
+  runGitOrThrow,
   WorktreeBranchHeldError,
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
@@ -45,6 +47,7 @@ import {
   type ParentWorktreeRef,
   type WorktreeContext,
 } from "../kitchen/worktrees/index.js";
+import { readParentHeadSha } from "../plating/plating-checkpoint.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
 import type { CookPort } from "./loop-ports.js";
@@ -296,6 +299,30 @@ export type ChildMergeOutcome =
 
 export type WaveMergeOutcome = ChildMergeOutcome;
 
+async function readPreWaveParentHead(
+  sourceCheckout: string,
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  deps: RankParallelDeps,
+): Promise<string> {
+  return enqueueWorktreeOp(session.sessionId, async () => {
+    const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+    const parent = worktrees.ensureParentWorktree(ctx);
+    return readParentHeadSha(parent.path);
+  });
+}
+
+function resetParentHardToSha(
+  ctx: WorktreeContext,
+  deps: RankParallelDeps,
+  preWaveParentSha: string,
+): void {
+  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+  const parent = worktrees.ensureParentWorktree(ctx);
+  runGitOrThrow(createProcessGitRunner(), parent.path, ["reset", "--hard", preWaveParentSha]);
+}
+
 async function handleMergeRollbackRank(
   harnessConfig: GrillConfig,
   session: SessionState,
@@ -303,12 +330,20 @@ async function handleMergeRollbackRank(
   stepIds: readonly string[],
   triggerStepId: string,
   scope: "child" | "parent",
+  deps: RankParallelDeps,
+  preWaveParentSha?: string,
 ): Promise<ChildMergeOutcome> {
   return enqueueWorktreeOp(session.sessionId, async () => {
+    if (preWaveParentSha) {
+      resetParentHardToSha(ctx, deps, preWaveParentSha);
+    }
     const rollback = rollbackRankChildren(ctx, stepIds);
+    const parentNote = preWaveParentSha
+      ? `; parent reset to ${preWaveParentSha.slice(0, 12)}`
+      : "";
     appendRecoveryNotes(
       session,
-      `Merge audit ROLLBACK_RANK on ${scope} for step "${triggerStepId}"; removed children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
+      `Merge audit ROLLBACK_RANK on ${scope} for step "${triggerStepId}"${parentNote}; removed children: ${rollback.removedStepIds.join(", ") || "(none)"}`,
     );
     for (const stepId of rollback.removedStepIds) {
       clearChildWorktreePath(session, stepId);
@@ -326,6 +361,7 @@ async function runChildAuditAndMerge(
   session: SessionState,
   stepId: string,
   deps: RankParallelDeps,
+  preWaveParentSha?: string,
 ): Promise<ChildMergeOutcome> {
   const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
   const mergeAudit = deps.mergeAudit ?? defaultMergeAuditPorts;
@@ -388,6 +424,8 @@ async function runChildAuditAndMerge(
       activeIds.length > 0 ? activeIds : [stepId],
       stepId,
       "child",
+      deps,
+      preWaveParentSha,
     );
   }
   if (!mergeAuditPassed(childAudit)) {
@@ -474,12 +512,14 @@ export async function runChildMergeForStep(
   stepId: string,
   deps: RankParallelDeps = {},
 ): Promise<ChildMergeOutcome> {
+  const preWaveParentSha = await readPreWaveParentHead(sourceCheckout, harnessConfig, session, deps);
   const outcome = await runChildAuditAndMerge(
     sourceCheckout,
     harnessConfig,
     session,
     stepId,
     deps,
+    preWaveParentSha,
   );
   if (outcome.type !== "merged") {
     return outcome;
@@ -494,7 +534,10 @@ export async function runSerializedChildMerges(
   session: SessionState,
   stepIds: readonly string[],
   deps: RankParallelDeps = {},
+  preWaveParentSha?: string,
 ): Promise<ChildMergeOutcome> {
+  const parentSha =
+    preWaveParentSha ?? (await readPreWaveParentHead(sourceCheckout, harnessConfig, session, deps));
   for (const stepId of stepIds) {
     const outcome = await runChildAuditAndMerge(
       sourceCheckout,
@@ -502,6 +545,7 @@ export async function runSerializedChildMerges(
       session,
       stepId,
       deps,
+      parentSha,
     );
     if (outcome.type !== "merged") {
       return outcome;
@@ -523,9 +567,10 @@ export async function runParentAuditForWave(
   options: ParentAuditForWaveOptions = {},
 ): Promise<ChildMergeOutcome> {
   const mergeAudit = deps.mergeAudit ?? defaultMergeAuditPorts;
-  const waveRepresentative = stepIds[0] ?? "";
+  const waveStepIds = stepIds.length > 0 ? [...stepIds] : [""];
+  const waveRepresentative = waveStepIds[0] ?? "";
   const parentAudit = await mergeAudit.runParentMergeAudit(
-    waveRepresentative,
+    waveStepIds,
     options.childWorktreePaths,
   );
   if (parentAudit.status === "transport-exhausted") {
@@ -570,12 +615,16 @@ export async function runWaveMergeChain(
   deps: RankParallelDeps = {},
 ): Promise<ChildMergeOutcome> {
   const childWorktreePathSnapshot = { ...(session.childWorktreePaths ?? {}) };
+  const preWaveParentSha = await readPreWaveParentHead(sourceCheckout, harnessConfig, session, deps);
+  session.preWaveParentSha = preWaveParentSha;
+  saveSession(harnessConfig, session);
   const childOutcome = await runSerializedChildMerges(
     sourceCheckout,
     harnessConfig,
     session,
     stepIds,
     deps,
+    preWaveParentSha,
   );
   if (childOutcome.type !== "merged") {
     return childOutcome;
@@ -591,16 +640,51 @@ export async function runWaveMergeChain(
   if (parentOutcome.type === "audit-rollback") {
     const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
     const activeIds = listActiveRankStepIds(session);
-    return await handleMergeRollbackRank(
+    const rolled = await handleMergeRollbackRank(
       harnessConfig,
       session,
       ctx,
       activeIds.length > 0 ? activeIds : stepIds,
       parentOutcome.stepId,
       "parent",
+      deps,
+      preWaveParentSha,
     );
+    delete session.preWaveParentSha;
+    saveSession(harnessConfig, session);
+    return rolled;
+  }
+  if (parentOutcome.type === "merged") {
+    delete session.preWaveParentSha;
+    saveSession(harnessConfig, session);
   }
   return parentOutcome;
+}
+
+export async function rollbackParentToPreWaveSha(
+  sourceCheckout: string,
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  stepIds: readonly string[],
+  triggerStepId: string,
+  deps: RankParallelDeps = {},
+): Promise<ChildMergeOutcome> {
+  const preWaveParentSha = session.preWaveParentSha;
+  const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+  const activeIds = listActiveRankStepIds(session);
+  const rolled = await handleMergeRollbackRank(
+    harnessConfig,
+    session,
+    ctx,
+    activeIds.length > 0 ? activeIds : stepIds,
+    triggerStepId,
+    "parent",
+    deps,
+    preWaveParentSha,
+  );
+  delete session.preWaveParentSha;
+  saveSession(harnessConfig, session);
+  return rolled;
 }
 
 export type ParallelCookOutcome =

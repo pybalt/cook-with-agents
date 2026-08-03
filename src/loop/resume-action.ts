@@ -6,7 +6,8 @@ export type LoopEntry =
   | "fix-on-child"
   | "fix-on-parent"
   | "continue-rank"
-  | "parent-audit-retry";
+  | "parent-audit-retry"
+  | "parent-audit-fix";
 
 export type ResumeAction =
   | { type: "exit"; exitCode: 0; message: string }
@@ -41,8 +42,9 @@ export function loopEntryFromRecoveryIntent(intent: RecoveryIntent): LoopEntry {
     case "retry-child-audit":
       return "continue-rank";
     case "retry-parent-audit":
-    case "fix-parent-audit":
       return "parent-audit-retry";
+    case "fix-parent-audit":
+      return "parent-audit-fix";
     case "fix-on-parent":
       return "fix-on-parent";
     case "retry-plating":
@@ -106,6 +108,9 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
   }
 
   if (phase === "fix") {
+    if (input.recovery?.intent === "fix-parent-audit") {
+      return { type: "run", entry: "parent-audit-fix" };
+    }
     if (currentRankId && childWorktreePaths?.[currentRankId]) {
       return { type: "run", entry: "fix-on-child" };
     }
@@ -124,7 +129,10 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
     (input.recovery?.intent === "fix-parent-audit" ||
       input.recovery?.intent === "retry-parent-audit")
   ) {
-    return { type: "run", entry: "parent-audit-retry" };
+    return {
+      type: "run",
+      entry: loopEntryFromRecoveryIntent(input.recovery.intent),
+    };
   }
 
   if (

@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +25,7 @@ import {
   probeLayout,
   removeSandboxWorktree,
   runGitOrThrow,
+  safeRemoveDirectory,
   type GitRunner,
 } from "../kitchen/worktrees/index.js";
 
@@ -133,8 +135,13 @@ function runSandboxLifecycleSelfcheck(git: GitRunner): void {
     const otherAngleId = "orphan-angle";
 
     const sandboxOnce = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
+    writeFileSync(join(sandboxOnce.path, "preserve.txt"), "keep me\n");
     const sandboxTwice = ensureSandboxWorktree(sourceCheckout, probeDir, probeId, angleId, git);
     assert(sandboxOnce.path === sandboxTwice.path, "ensureSandboxWorktree should be idempotent");
+    assert(
+      existsSync(join(sandboxOnce.path, "preserve.txt")),
+      "ensureSandboxWorktree should preserve an existing valid sandbox",
+    );
     assert(existsSync(sandboxOnce.path), "sandbox worktree path should exist");
     assert(
       sandboxOnce.branch === `probe/${probeId}/${angleId}`,
@@ -185,10 +192,31 @@ function runSandboxLifecycleSelfcheck(git: GitRunner): void {
   }
 }
 
+function runSymlinkEscapeSelfcheck(): void {
+  const root = mkdtempSync(join(tmpdir(), "cook-worktree-symlink-"));
+  try {
+    const kitchen = join(root, "kitchen");
+    const outside = join(root, "outside");
+    mkdirSync(kitchen, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "secret.txt"), "secret\n");
+    const linkPath = join(kitchen, "escape-link");
+    symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+    assertThrows(
+      () => safeRemoveDirectory(kitchen, linkPath),
+      WorktreePathEscapeError,
+    );
+    assert(existsSync(outside), "symlink escape target must not be deleted");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function runWorktreeLayoutSelfcheck(): void {
   runLayoutDelegationSelfcheck();
   runProbeLayoutSelfcheck();
   runPathEscapeSelfcheck();
+  runSymlinkEscapeSelfcheck();
   runSandboxLifecycleSelfcheck(createProcessGitRunner());
 }
 

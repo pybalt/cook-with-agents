@@ -124,7 +124,7 @@ function runResumeActionSelfcheck(): void {
     { intent: "continue-rank", entry: "continue-rank" },
     { intent: "retry-child-audit", entry: "continue-rank" },
     { intent: "retry-parent-audit", entry: "parent-audit-retry" },
-    { intent: "fix-parent-audit", entry: "parent-audit-retry" },
+    { intent: "fix-parent-audit", entry: "parent-audit-fix" },
     { intent: "fix-on-parent", entry: "fix-on-parent" },
     { intent: "retry-plating", entry: "test-cycle" },
     { intent: "replan", entry: "new-slice" },
@@ -181,7 +181,7 @@ function runResumeActionSelfcheck(): void {
     "rank phase with active wave should continue-rank",
   );
 
-  for (const intent of ["retry-parent-audit", "fix-parent-audit"] as const) {
+  for (const intent of ["retry-parent-audit"] as const) {
     const mergeAuditRetry = resolveResumeAction({
       phase: "merge-audit",
       force: false,
@@ -198,6 +198,22 @@ function runResumeActionSelfcheck(): void {
       `merge-audit phase with intent ${intent} should run parent-audit-retry`,
     );
   }
+
+  const mergeAuditFix = resolveResumeAction({
+    phase: "merge-audit",
+    force: false,
+    failureMessage,
+    recovery: {
+      intent: "fix-parent-audit",
+      cause: "operational",
+      attempts: 1,
+      madeProgress: false,
+    },
+  });
+  assert(
+    mergeAuditFix.type === "run" && mergeAuditFix.entry === "parent-audit-fix",
+    "merge-audit phase with intent fix-parent-audit should run parent-audit-fix",
+  );
 
   const mergeAuditWithChildren = resolveResumeAction({
     phase: "merge-audit",

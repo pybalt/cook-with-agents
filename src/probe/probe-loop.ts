@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ProviderFatalError, RecoverableSessionError } from "../agents/errors.js";
 import { createAgentProvider } from "../agents/create-agent-provider.js";
@@ -6,6 +6,7 @@ import type { AgentRunHooks } from "../agents/hooks.js";
 import {
   acquireHarnessLock,
   HEARTBEAT_INTERVAL_MS,
+  LockLostError,
   type AcquireHarnessLockOptions,
   type HarnessLock,
 } from "../kitchen/lock.js";
@@ -27,8 +28,12 @@ import {
 import { reviewBurners, type BurnerReviewPorts } from "./burner-review.js";
 import { reconcileOrphanSandboxes, runBurner, type BurnerSandboxPorts } from "./burner-sandbox.js";
 import {
+  ARTIFACT_CAPS,
   formatBlockedAnglesBlock,
   formatBurnerVerdictsBlock,
+  readBoundedArtifact,
+  validateAngleReportBody,
+  validateFindingsBody,
   writeAngleReport,
   writeFindings,
 } from "./findings-format.js";
@@ -226,7 +231,8 @@ function normalizePlannedAngles(
   probe: ProbeSessionState,
 ): ForagerSpec[] {
   const parsed = parseAngles(markdown);
-  const validated = validateAngles(parsed, angleLimits(config));
+  const focal = hasFocalTest(config) ? config.testCommands[0]! : null;
+  const validated = validateAngles(parsed, angleLimits(config), focal);
   const withWeb = ensureWebAngle(validated.specs, probe.brief);
   const focalAvailable = hasFocalTest(config);
   const withoutBurners = dropBurnersWithoutFocalTest(withWeb.specs, focalAvailable);
@@ -262,13 +268,28 @@ function redactAnglesFile(config: GrillConfig, probeId: string): void {
   writeFileSync(anglesPath, redactSecrets(raw, config.apiKey));
 }
 
-function angleHasReport(config: GrillConfig, probeId: string, angleId: string): boolean {
-  return existsSync(probePathFor(config, probeId, `findings/${angleId}.md`));
+function angleReportIsComplete(
+  config: GrillConfig,
+  probeId: string,
+  spec: ForagerSpec,
+): boolean {
+  const reportPath = probePathFor(config, probeId, `findings/${spec.id}.md`);
+  if (!existsSync(reportPath)) {
+    return false;
+  }
+  const body = readBoundedArtifact(reportPath, ARTIFACT_CAPS.angleReport.maxBytes);
+  return validateAngleReportBody(body, spec.source) === null;
 }
 
 function pendingForageSpecs(config: GrillConfig, probe: ProbeSessionState): ForagerSpec[] {
   const angles = probe.angles ?? [];
-  return angles.filter((spec) => !angleHasReport(config, probe.probeId, spec.id));
+  const completed = new Set(probe.completedAngleIds ?? []);
+  return angles.filter((spec) => {
+    if (!completed.has(spec.id)) {
+      return true;
+    }
+    return !angleReportIsComplete(config, probe.probeId, spec);
+  });
 }
 
 function burnerSpecs(probe: ProbeSessionState): Array<ForagerSpec & { source: "burner" }> {
@@ -307,7 +328,28 @@ function destroyAllSandboxes(
   probe.sandboxPaths = {};
 }
 
-function clearAngleProgress(probe: ProbeSessionState): void {
+function clearProbeArtifacts(config: GrillConfig, probeId: string): void {
+  const artifactNames = ["ANGLES.md", "FINDINGS.md"];
+  for (const name of artifactNames) {
+    const path = probePathFor(config, probeId, name);
+    if (existsSync(path)) {
+      rmSync(path, { force: true });
+    }
+  }
+
+  for (const subdir of ["findings", "patches"] as const) {
+    const dir = probePathFor(config, probeId, subdir);
+    if (!existsSync(dir)) {
+      continue;
+    }
+    for (const entry of readdirSync(dir)) {
+      rmSync(probePathFor(config, probeId, `${subdir}/${entry}`), { force: true });
+    }
+  }
+}
+
+function clearAngleProgress(config: GrillConfig, probe: ProbeSessionState): void {
+  clearProbeArtifacts(config, probe.probeId);
   probe.angles = undefined;
   probe.completedAngleIds = [];
   probe.blockedAngleIds = [];
@@ -370,6 +412,14 @@ async function phasePlanAngles(
     if (verdict === "BLOCKED") {
       return failProbe(config, probe, ports, "chef blocked angle planning");
     }
+    if (verdict !== "READY") {
+      if (attempt === 1) {
+        return failProbe(config, probe, ports, "chef angles missing ANGLES: READY verdict");
+      }
+      replanFeedback = "missing ANGLES: READY verdict line";
+      logProbe(config, probe, `angle plan rejected — ${replanFeedback}`);
+      continue;
+    }
 
     try {
       const markdown = readAnglesMarkdown(config, probe.probeId);
@@ -405,6 +455,14 @@ async function phaseForage(
 ): Promise<number | null> {
   reconcileOrphanSandboxes(config, probe, ports.burnerSandbox);
 
+  const webAngles = (probe.angles ?? []).filter((spec) => spec.source === "web");
+  if (webAngles.length > 0) {
+    const provider = createAgentProvider(config);
+    if (!provider.capabilities().webSearch) {
+      return failProbe(config, probe, ports, "provider lacks web search capability for web angles");
+    }
+  }
+
   const pending = pendingForageSpecs(config, probe);
   if (pending.length > 0) {
     try {
@@ -427,6 +485,27 @@ async function phaseForage(
 
   if (angles.length > 0 && completed.size === 0 && blocked.size === angles.length) {
     return failProbe(config, probe, ports, "every forager blocked");
+  }
+
+  if (
+    webAngles.length > 0 &&
+    webAngles.every((spec) => blocked.has(spec.id) && !completed.has(spec.id))
+  ) {
+    return failProbe(config, probe, ports, "mandatory web angle blocked");
+  }
+
+  const incompleteCompleted = (probe.completedAngleIds ?? []).filter(
+    (angleId) => {
+      const spec = angles.find((angle) => angle.id === angleId);
+      return spec ? !angleReportIsComplete(config, probe.probeId, spec) : true;
+    },
+  );
+  if (incompleteCompleted.length > 0) {
+    probe.completedAngleIds = (probe.completedAngleIds ?? []).filter(
+      (angleId) => !incompleteCompleted.includes(angleId),
+    );
+    saveProbe(config, probe);
+    return null;
   }
 
   probe.phase = burnerSpecs(probe).length > 0 ? "review-burners" : "synthesize";
@@ -503,9 +582,17 @@ async function phaseSynthesize(
     }
 
     const findingsDiskPath = probePathFor(config, probe.probeId, "FINDINGS.md");
-    const diskBody = existsSync(findingsDiskPath) ? readFileSync(findingsDiskPath, "utf8") : "";
+    const diskBody = existsSync(findingsDiskPath)
+      ? readBoundedArtifact(findingsDiskPath, ARTIFACT_CAPS.findings.maxBytes)
+      : "";
 
-    if (verdict === "DONE" && diskBody.trim().length > 0) {
+    if (verdict === "DONE") {
+      const schemaError = validateFindingsBody(diskBody);
+      if (schemaError) {
+        synthesisFeedback = schemaError;
+        logProbe(config, probe, `synthesis incomplete — ${synthesisFeedback}`);
+        continue;
+      }
       const writeResult = writeFindings(config, probe, diskBody);
       const findingsPath = probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
       probe.findingsPath = findingsPath;
@@ -587,6 +674,7 @@ export function createDefaultProbeLoopPorts(
   };
 
   const foragerPool: ForagerPoolPorts = {
+    git,
     runForager: burnerSandbox.runForager,
     async runBurner(input) {
       return runBurner(input.config, input.probe, input.spec, burnerSandbox);
@@ -612,19 +700,30 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
   });
 
   let shutdownRequested = false;
-  let heartbeatWarned = false;
+  let lockOwnershipLost = false;
   const heartbeatTimer = setInterval(() => {
-    const ok: unknown = harnessLock.heartbeat();
-    if (ok === false && !heartbeatWarned && probe) {
-      heartbeatWarned = true;
-      logProbe(config, probe, "kitchen.lock heartbeat rejected — lock may have been taken over");
+    try {
+      harnessLock.heartbeat();
+    } catch (err) {
+      lockOwnershipLost = true;
+      if (probe) {
+        logProbe(
+          config,
+          probe,
+          err instanceof LockLostError
+            ? "kitchen.lock ownership lost — aborting probe"
+            : "kitchen.lock heartbeat failed — aborting probe",
+        );
+      }
     }
   }, HEARTBEAT_INTERVAL_MS);
   heartbeatTimer.unref();
 
   const stopHeartbeatAndReleaseLock = (): void => {
     clearInterval(heartbeatTimer);
-    harnessLock.release();
+    if (!lockOwnershipLost) {
+      harnessLock.release();
+    }
   };
 
   const removeSignalHandlers = installSignalHandlers({
@@ -699,6 +798,14 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
     if (options.resume) {
       const resumeAction = resolveResumePhase(probe, options);
       if (resumeAction === "exit-done") {
+        const findingsDiskPath = probePathFor(config, probe.probeId, "FINDINGS.md");
+        const findingsBody = existsSync(findingsDiskPath)
+          ? readBoundedArtifact(findingsDiskPath, ARTIFACT_CAPS.findings.maxBytes)
+          : "";
+        const schemaError = validateFindingsBody(findingsBody);
+        if (schemaError) {
+          return failProbe(config, probe, ports, `probe marked done but FINDINGS invalid — ${schemaError}`);
+        }
         const findingsPath =
           probe.findingsPath ?? probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
         console.log(findingsPath);
@@ -710,11 +817,11 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
         return 1;
       }
       if (resumeAction === "force-replan") {
-        clearAngleProgress(probe);
+        clearAngleProgress(config, probe);
         destroyAllSandboxes(config, probe, ports);
         probe.phase = "plan-angles";
         saveProbe(config, probe);
-        logProbe(config, probe, "force restart — sandboxes torn down, replanning angles");
+        logProbe(config, probe, "force restart — artifacts cleared, sandboxes torn down, replanning angles");
       }
     }
 
@@ -729,6 +836,9 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
     }
 
     while (probe.phase !== "done" && probe.phase !== "failed") {
+      if (lockOwnershipLost) {
+        return failProbe(config, probe, ports, "kitchen.lock ownership lost");
+      }
       let exitCode: number | null = null;
 
       switch (probe.phase) {
@@ -753,6 +863,14 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
     }
 
     if (probe.phase === "done") {
+      const findingsDiskPath = probePathFor(config, probe.probeId, "FINDINGS.md");
+      const findingsBody = existsSync(findingsDiskPath)
+        ? readBoundedArtifact(findingsDiskPath, ARTIFACT_CAPS.findings.maxBytes)
+        : "";
+      const schemaError = validateFindingsBody(findingsBody);
+      if (schemaError) {
+        return failProbe(config, probe, ports, `probe marked done but FINDINGS invalid — ${schemaError}`);
+      }
       const findingsPath =
         probe.findingsPath ?? probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
       console.log(findingsPath);

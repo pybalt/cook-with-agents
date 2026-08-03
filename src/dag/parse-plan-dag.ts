@@ -88,6 +88,16 @@ function assertUniqueIds(steps: PlanStep[]): void {
   }
 }
 
+function assertUniqueIndices(steps: PlanStep[]): void {
+  const seen = new Set<number>();
+  for (const step of steps) {
+    if (seen.has(step.index)) {
+      throw new DagInvalidPlanError(`Duplicate plan step index: ${step.index}`);
+    }
+    seen.add(step.index);
+  }
+}
+
 function assertKnownDependencies(steps: PlanStep[]): void {
   const ids = new Set(steps.map((step) => step.id));
   for (const step of steps) {
@@ -189,6 +199,7 @@ export function parsePlanDag(planMarkdown: string): PlanStep[] {
 
   const steps = hasExplicitId ? parsed : applyLegacyLinearDependencies(parsed);
   assertUniqueIds(steps);
+  assertUniqueIndices(steps);
   assertKnownDependencies(steps);
   assertAcyclic(steps);
   return steps;
