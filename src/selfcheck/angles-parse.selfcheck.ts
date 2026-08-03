@@ -57,11 +57,17 @@ function collectTsFiles(dir: string): string[] {
 
 function assertNoLoopImports(): void {
   const probeRoot = resolve(process.cwd(), "src/probe");
-  const forbidden = /\bfrom\s+["'][^"']*\/loop\//;
+  const loopImport = /\bfrom\s+["']([^"']*\/loop\/[^"']+)["']/g;
+  const allowedLoopImport = "../loop/signal-shutdown.js";
   for (const filePath of collectTsFiles(probeRoot)) {
     const relPath = relative(resolve(process.cwd(), "src"), filePath).split(sep).join("/");
     const content = readFileSync(filePath, "utf8");
-    assert(!forbidden.test(content), `${relPath} must not import from src/loop/`);
+    for (const match of content.matchAll(loopImport)) {
+      assert(
+        match[1] === allowedLoopImport,
+        `${relPath} must not import from src/loop/ (except ${allowedLoopImport}), found ${match[1]}`,
+      );
+    }
   }
 }
 
@@ -234,6 +240,16 @@ brief: needs test
 hypothesis: maybe true
 `);
   assertThrows(() => validateAngles(missingTest, limits), "bad-burner", ["requires test"]);
+
+  const dottedId = parseAngles(`## api.v2 [codebase]
+brief: dotted id
+`);
+  assertThrows(() => validateAngles(dottedId, limits), "api.v2", ["invalid angle id"]);
+
+  const traversalId = parseAngles(`## ../x [codebase]
+brief: traversal id
+`);
+  assertThrows(() => validateAngles(traversalId, limits), "../x", ["invalid angle id"]);
 }
 
 function runEnsureWebSelfcheck(): void {
@@ -255,6 +271,16 @@ brief: already here
   const noop = ensureWebAngle(existingWeb, "ignored");
   assert(noop.specs.length === 1, "existing web angle is a no-op");
   assert(noop.adjustments.length === 0, "no adjustment when web angle exists");
+
+  const takenWebContext = parseAngles(`## web-context [codebase]
+brief: id already taken
+`);
+  const secondInjection = ensureWebAngle(takenWebContext, "needs web angle");
+  assert(secondInjection.specs.length === 2, "web angle injected when web-context id taken");
+  assert(
+    secondInjection.specs[1]!.id === "web-context-2",
+    "injected angle id should be web-context-2 when web-context is taken",
+  );
 
   const longBrief = "line one\nline two ".repeat(30);
   const truncated = truncateBriefForWeb(longBrief);

@@ -51,6 +51,7 @@ export {
   childNeedsRebaseOntoParent,
   ensureChildWorktree,
   ensureParentWorktree,
+  ensureRecordedParentWorktree,
   mergeChildIntoParent,
   rebaseChildOntoParentIfStale,
   removeChildWorktree,

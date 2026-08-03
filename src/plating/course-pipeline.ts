@@ -212,6 +212,12 @@ async function runCoursePipelineAsync(
     const course = courses[i]!;
     const courseResult = await course.execute(ctx);
     const testResult = courseResultToTestResult(courseResult);
+    if (courseResultFailed(courseResult)) {
+      pipelineCourses.push({ command: course.label, result: testResult });
+      exitCode = effectiveCourseExitCode(courseResult);
+      stoppedEarly = i < courses.length - 1;
+      break;
+    }
     await options.onCourseCompleted?.({
       index: i,
       courseId: course.label,
@@ -219,11 +225,6 @@ async function runCoursePipelineAsync(
       output: testResult.combined,
     });
     pipelineCourses.push({ command: course.label, result: testResult });
-    if (courseResultFailed(courseResult)) {
-      exitCode = effectiveCourseExitCode(courseResult);
-      stoppedEarly = i < courses.length - 1;
-      break;
-    }
   }
 
   const failureCourseIndex =

@@ -8,6 +8,7 @@ import { runWaitCommand } from "../cli/wait-cli.js";
 import {
   ensureParentWorktree,
   createProcessGitRunner,
+  runGitBestEffort,
   runGitOrThrow,
   type GitRunner,
   type WorktreeContext,
@@ -81,6 +82,11 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
   const cwd = mkdtempSync(join(tmpdir(), "wait-integrate-selfcheck-"));
   const kitchenDir = ".kitchen-wait-integrate";
   const config = makeConfig(cwd, kitchenDir);
+  const tempRepos: string[] = [];
+  const trackTempRepo = (path: string): string => {
+    tempRepos.push(path);
+    return path;
+  };
 
   try {
     writeSession(config, {
@@ -420,7 +426,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(failedExit === 1, "wait should exit non-zero on failed");
 
-    const sourceCheckout = mkdtempSync(join(tmpdir(), "wait-integrate-source-"));
+    const sourceCheckout = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-source-")));
     const git = createProcessGitRunner();
     initGitRepo(sourceCheckout, git, [kitchenDir]);
     const integrateConfig = makeConfig(sourceCheckout, kitchenDir);
@@ -467,7 +473,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(cliExit === 0, "integrate CLI should exit 0 on already-merged clean state");
 
-    const dirtySource = mkdtempSync(join(tmpdir(), "wait-integrate-dirty-"));
+    const dirtySource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-dirty-")));
     initGitRepo(dirtySource, git, [kitchenDir]);
     const dirtyDishId = "20260101T000002Z-cccc";
     const dirtyConfig = makeConfig(dirtySource, kitchenDir);
@@ -508,7 +514,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       );
     }
 
-    const untrackedSource = mkdtempSync(join(tmpdir(), "wait-integrate-untracked-"));
+    const untrackedSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-untracked-")));
     initGitRepo(untrackedSource, git, [kitchenDir]);
     const untrackedDishId = "20260101T000004Z-eeee";
     const untrackedConfig = makeConfig(untrackedSource, kitchenDir);
@@ -571,7 +577,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       );
     }
 
-    const conflictSource = mkdtempSync(join(tmpdir(), "wait-integrate-conflict-"));
+    const conflictSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-conflict-")));
     initGitRepo(conflictSource, git, [kitchenDir]);
 
     const conflictDishId = "20260101T000001Z-bbbb";
@@ -626,11 +632,64 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(conflictCliExit === 1, "integrate CLI should exit non-zero on conflict");
 
-    rmSync(sourceCheckout, { recursive: true, force: true });
-    rmSync(dirtySource, { recursive: true, force: true });
-    rmSync(untrackedSource, { recursive: true, force: true });
-    rmSync(conflictSource, { recursive: true, force: true });
+    const mergeHeadSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-merge-head-")));
+    initGitRepo(mergeHeadSource, git, [kitchenDir]);
+    const mergeHeadDishId = "20260101T000005Z-ffff";
+    const mergeHeadConfig = makeConfig(mergeHeadSource, kitchenDir);
+    const mergeHeadDishDir = resolve(mergeHeadSource, kitchenDir, "dishes", mergeHeadDishId);
+    mkdirSync(mergeHeadDishDir, { recursive: true });
+    const mergeHeadCtx: WorktreeContext = {
+      sourceCheckout: mergeHeadSource,
+      dishSessionDir: mergeHeadDishDir,
+      sessionId: mergeHeadDishId,
+    };
+    const mergeHeadParent = ensureParentWorktree(mergeHeadCtx, git);
+    writeFileSync(join(mergeHeadParent.path, "merge-head-feature.txt"), "from parent\n");
+    runGitOrThrow(git, mergeHeadParent.path, ["add", "merge-head-feature.txt"]);
+    runGitOrThrow(git, mergeHeadParent.path, ["commit", "-m", "parent merge-head feature"]);
+
+    runGitOrThrow(git, mergeHeadSource, ["checkout", "-b", "side"]);
+    writeFileSync(join(mergeHeadSource, "side.txt"), "side\n");
+    runGitOrThrow(git, mergeHeadSource, ["add", "side.txt"]);
+    runGitOrThrow(git, mergeHeadSource, ["commit", "-m", "side commit"]);
+    runGitOrThrow(git, mergeHeadSource, ["checkout", "@{-1}"]);
+    runGitBestEffort(git, mergeHeadSource, ["merge", "--no-ff", "--no-commit", "side"]);
+    assert(
+      runGitBestEffort(git, mergeHeadSource, ["rev-parse", "-q", "MERGE_HEAD"]).exitCode === 0,
+      "merge in progress should leave MERGE_HEAD",
+    );
+
+    const mergeHeadSession: SessionState = {
+      sessionId: mergeHeadDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: mergeHeadParent.path,
+      sourceCheckoutPath: mergeHeadSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(mergeHeadConfig, mergeHeadSession);
+
+    const mergeHead = integrateParentIntoSourceCheckout(mergeHeadSession, git);
+    assert(mergeHead.status === "error", "integrate with MERGE_HEAD should be refused");
+    if (mergeHead.status === "error") {
+      assert(
+        mergeHead.message.includes("merge in progress"),
+        "MERGE_HEAD refusal should mention the merge in progress",
+      );
+    }
+    assert(
+      runGitBestEffort(git, mergeHeadSource, ["rev-parse", "-q", "MERGE_HEAD"]).exitCode === 0,
+      "integrate refusal must not auto-abort the in-progress merge",
+    );
+    runGitBestEffort(git, mergeHeadSource, ["merge", "--abort"]);
   } finally {
+    for (const repo of tempRepos) {
+      rmSync(repo, { recursive: true, force: true });
+    }
     const harnessPath = resolve(cwd, kitchenDir);
     if (existsSync(harnessPath)) {
       rmSync(harnessPath, { recursive: true, force: true });

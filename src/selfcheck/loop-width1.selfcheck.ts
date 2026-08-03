@@ -784,8 +784,14 @@ async function runMergeConflictRecoverySelfcheck(): Promise<void> {
     assert(outcome.type === "merge-conflict", `expected merge-conflict, got ${outcome.type}`);
     assert((session.recoveryNotes?.length ?? 0) > 0, "recovery notes should be set on merge conflict");
     assert(session.childWorktreePaths?.alpha !== undefined, "child path should be retained on merge conflict");
-    handleWidth1CookOutcome(config, session, outcome, "implement");
-    assert(session.phase === "recovery", "merge conflict should move dish to recovery phase");
+    assert(
+      session.mergeAuditNotes?.includes("[child:alpha]") === true,
+      "conflict notes should be appended scoped child:alpha",
+    );
+    const handle = handleWidth1CookOutcome(config, session, outcome, "implement");
+    assert(handle === "fix-on-child", "merge conflict should route fix-on-child");
+    assert(session.phase === "fix", "merge conflict should move dish to fix phase");
+    assert(session.currentRankId === "alpha", "merge conflict should keep currentRankId for the fix");
   });
 }
 

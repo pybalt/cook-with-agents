@@ -31,6 +31,13 @@ function runHelpSelfcheck(): void {
   assertContains(help, "--max-parallel-steps", "max parallel steps flag");
   assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
   assertContains(help, "--dry-run", "dry-run flag");
+  assertContains(help, "--dish", "status dish flag");
+  assertContains(help, "--probe", "status probe flag");
+  assertContains(help, "0 = never restart", "supervisor zero restarts note");
+
+  const integrateIndex = help.indexOf("cook integrate [dishId]\n");
+  const integrateSection = integrateIndex >= 0 ? help.slice(integrateIndex) : help;
+  assertNotContains(integrateSection, "not yet implemented", "integrate must not claim unimplemented");
 
   assertContains(help, "shell: false", "shell false");
   assertContains(help, "&&", "forbid shell &&");
@@ -48,8 +55,10 @@ function runHelpSelfcheck(): void {
   assertContains(help, "npm run typecheck", "example npm run typecheck");
   assertContains(help, "--test npm test", "multi-test example");
 
-  assertContains(help, "cmd /c", "windows cmd recovery");
+  assertContains(help, "cmd.exe /d /s /c", "windows cmd recovery");
   assertContains(help, ".cmd", "windows cmd shim");
+  assertContains(help, "Backslashes are literal in unquoted tokens", "windows literal backslash note");
+  assertContains(help, "force-terminates the holder process", "win32 stale-lock force-terminate note");
 
   assertContains(help, "--force", "force flag");
   assertContains(help, "done", "resume done");

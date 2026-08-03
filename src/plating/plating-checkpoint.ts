@@ -15,13 +15,22 @@ export function courseIdsFromPlatingSpecs(specs: readonly PlatingCourseSpec[]): 
   return specs.map(labelForPlatingSpec);
 }
 
+const READ_PARENT_HEAD_SHA_TIMEOUT_MS = 30_000;
+
 export function readParentHeadSha(parentPath: string): string {
   const result = spawnSync("git", ["rev-parse", "HEAD"], {
     cwd: parentPath,
     encoding: "utf8",
+    timeout: READ_PARENT_HEAD_SHA_TIMEOUT_MS,
   });
+  if (result.error) {
+    throw new Error(
+      `git rev-parse HEAD failed in "${parentPath}": ${result.error.message}`,
+    );
+  }
   if (result.status !== 0) {
-    return "";
+    const detail = (result.stderr ?? "").trim() || `exit code ${result.status}`;
+    throw new Error(`git rev-parse HEAD failed in "${parentPath}": ${detail}`);
   }
   return result.stdout.trim();
 }
@@ -91,6 +100,12 @@ export function validatePlatingCheckpointForResume(
   }
   if (checkpoint.fingerprint !== fingerprint) {
     return 0;
+  }
+  const failedIndices = checkpoint.completed
+    .filter((entry) => entry.exitCode !== 0)
+    .map((entry) => entry.index);
+  if (failedIndices.length > 0) {
+    return Math.min(checkpoint.nextIndex, Math.min(...failedIndices));
   }
   return checkpoint.nextIndex;
 }

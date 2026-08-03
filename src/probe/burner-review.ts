@@ -11,6 +11,7 @@ import { probeHarnessRelativePath } from "./probe-state.js";
 export interface BurnerReviewPorts {
   runChef(prompt: string): Promise<string>;
   logProbe(config: GrillConfig, probe: ProbeSessionState, message: string): void;
+  saveProbe?(config: GrillConfig, probe: ProbeSessionState): void;
 }
 
 export function parseBurnerVerdict(text: string): BurnerVerdict | null {
@@ -24,6 +25,9 @@ export function parseBurnerVerdict(text: string): BurnerVerdict | null {
 }
 
 function regressionTestCommands(config: GrillConfig): string[] {
+  if (config.testCommands.length === 0) {
+    return [];
+  }
   return config.testCommands.slice(1);
 }
 
@@ -101,7 +105,8 @@ async function requestChefVerdict(
     return firstVerdict;
   }
 
-  const secondOutput = await ports.runChef(prompt);
+  const retryPrompt = `${prompt}\n\nYour previous response had no verdict line. End your response with exactly one line: BURNER: CONFIRMED, BURNER: REJECTED, or BURNER: INCONCLUSIVE.`;
+  const secondOutput = await ports.runChef(retryPrompt);
   return parseBurnerVerdict(secondOutput);
 }
 
@@ -128,6 +133,7 @@ export async function reviewBurner(
 
   applyReviewedVerdict(outcome, verdict);
   ports.logProbe(config, probe, `burner ${outcome.angleId} — chef says ${verdict}`);
+  ports.saveProbe?.(config, probe);
 }
 
 export async function reviewBurners(

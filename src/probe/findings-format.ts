@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactSecrets } from "../kitchen/secrets.js";
 import { assertSafeSessionId, harnessRoot } from "../kitchen/state.js";
@@ -153,6 +153,20 @@ export function writeAngleReport(
 ): ArtifactWriteResult {
   const path = angleReportPath(config, probe.probeId, angleId);
   return writeArtifact(config, path, body, ARTIFACT_CAPS.angleReport);
+}
+
+export function redactAngleReportOnDisk(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  angleId: string,
+): boolean {
+  const path = angleReportPath(config, probe.probeId, angleId);
+  if (!existsSync(path)) {
+    return false;
+  }
+  const raw = readFileSync(path, "utf8");
+  writeFileSync(path, redactSecrets(raw, config.apiKey));
+  return true;
 }
 
 export function writeFindings(

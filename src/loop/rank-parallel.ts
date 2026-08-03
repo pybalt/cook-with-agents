@@ -27,6 +27,7 @@ import {
 import {
   ensureChildWorktree,
   ensureParentWorktree,
+  ensureRecordedParentWorktree,
   mergeChildIntoParent,
   rebaseChildOntoParentIfStale,
   removeChildWorktree,
@@ -66,6 +67,10 @@ export { defaultMergeAuditPorts } from "./merge-audit-stub.js";
 
 export interface WorktreeLifecyclePorts {
   ensureParentWorktree(ctx: WorktreeContext): ParentWorktreeRef;
+  ensureRecordedParentWorktree?(
+    ctx: WorktreeContext,
+    recordedPath: string | null | undefined,
+  ): ParentWorktreeRef;
   ensureChildWorktree(ctx: WorktreeContext, stepId: string): ChildWorktreeRef;
   rebaseChildOntoParentIfStale(
     ctx: WorktreeContext,
@@ -85,6 +90,7 @@ export type RankWidth1Deps = RankParallelDeps;
 
 export const defaultWorktreeLifecyclePorts: WorktreeLifecyclePorts = {
   ensureParentWorktree,
+  ensureRecordedParentWorktree,
   ensureChildWorktree,
   rebaseChildOntoParentIfStale,
   mergeChildIntoParent,
@@ -257,12 +263,22 @@ export function openDishParentWorktree(
   session: SessionState,
   deps: RankParallelDeps = {},
 ): string {
+  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
+  const ctx = buildWorktreeContext(sourceCheckout, config, session);
+
+  if (worktrees.ensureRecordedParentWorktree) {
+    const parent = worktrees.ensureRecordedParentWorktree(ctx, session.parentWorktreePath);
+    if (parent.path !== session.parentWorktreePath) {
+      setParentWorktreePath(session, parent.path);
+      saveSession(config, session);
+    }
+    return parent.path;
+  }
+
   if (session.parentWorktreePath && existsSync(session.parentWorktreePath)) {
     return session.parentWorktreePath;
   }
 
-  const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
-  const ctx = buildWorktreeContext(sourceCheckout, config, session);
   const parent = worktrees.ensureParentWorktree(ctx);
   setParentWorktreePath(session, parent.path);
   saveSession(config, session);
@@ -398,6 +414,17 @@ async function runChildAuditAndMerge(
         session,
         `Merge conflict on step "${stepId}"; parent restored clean; child retained at ${childPath}`,
       );
+      appendMergeAuditNotes(
+        session,
+        `child:${stepId}`,
+        [
+          `Merging your branch (${err.childBranch}) into the parent worktree (${err.parentPath}) hit git conflicts; the merge was aborted and the parent restored clean.`,
+          `Git reported: ${err.message}`,
+          "A sibling step of this rank merged into the parent first, so overlapping hunks now conflict.",
+          "Resolve the conflicts in your child worktree against the current parent branch and commit — the chef will re-audit this step afterwards.",
+        ].join("\n"),
+      );
+      saveSession(harnessConfig, session);
       return {
         type: "merge-conflict",
         stepId,
@@ -484,27 +511,23 @@ export async function runSerializedChildMerges(
   return { type: "merged" };
 }
 
-export async function runWaveMergeChain(
-  sourceCheckout: string,
+export interface ParentAuditForWaveOptions {
+  childWorktreePaths?: Record<string, string>;
+}
+
+export async function runParentAuditForWave(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepIds: readonly string[],
   deps: RankParallelDeps = {},
+  options: ParentAuditForWaveOptions = {},
 ): Promise<ChildMergeOutcome> {
   const mergeAudit = deps.mergeAudit ?? defaultMergeAuditPorts;
-  const childOutcome = await runSerializedChildMerges(
-    sourceCheckout,
-    harnessConfig,
-    session,
-    stepIds,
-    deps,
-  );
-  if (childOutcome.type !== "merged") {
-    return childOutcome;
-  }
-
   const waveRepresentative = stepIds[0] ?? "";
-  const parentAudit = await mergeAudit.runParentMergeAudit(waveRepresentative);
+  const parentAudit = await mergeAudit.runParentMergeAudit(
+    waveRepresentative,
+    options.childWorktreePaths,
+  );
   if (parentAudit.status === "transport-exhausted") {
     appendRecoveryNotes(
       session,
@@ -524,16 +547,8 @@ export async function runWaveMergeChain(
     return { type: "audit-invalid-output", stepId: waveRepresentative, scope: "parent" };
   }
   if (parentAudit.verdict === "ROLLBACK_RANK") {
-    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
-    const activeIds = listActiveRankStepIds(session);
-    return await handleMergeRollbackRank(
-      harnessConfig,
-      session,
-      ctx,
-      activeIds.length > 0 ? activeIds : stepIds,
-      waveRepresentative,
-      "parent",
-    );
+    saveSession(harnessConfig, session);
+    return { type: "audit-rollback", stepId: waveRepresentative, scope: "parent" };
   }
   if (!mergeAuditPassed(parentAudit)) {
     appendRecoveryNotes(
@@ -545,6 +560,47 @@ export async function runWaveMergeChain(
   }
 
   return { type: "merged" };
+}
+
+export async function runWaveMergeChain(
+  sourceCheckout: string,
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  stepIds: readonly string[],
+  deps: RankParallelDeps = {},
+): Promise<ChildMergeOutcome> {
+  const childWorktreePathSnapshot = { ...(session.childWorktreePaths ?? {}) };
+  const childOutcome = await runSerializedChildMerges(
+    sourceCheckout,
+    harnessConfig,
+    session,
+    stepIds,
+    deps,
+  );
+  if (childOutcome.type !== "merged") {
+    return childOutcome;
+  }
+
+  const parentOutcome = await runParentAuditForWave(
+    harnessConfig,
+    session,
+    stepIds,
+    deps,
+    { childWorktreePaths: childWorktreePathSnapshot },
+  );
+  if (parentOutcome.type === "audit-rollback") {
+    const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
+    const activeIds = listActiveRankStepIds(session);
+    return await handleMergeRollbackRank(
+      harnessConfig,
+      session,
+      ctx,
+      activeIds.length > 0 ? activeIds : stepIds,
+      parentOutcome.stepId,
+      "parent",
+    );
+  }
+  return parentOutcome;
 }
 
 export type ParallelCookOutcome =
@@ -626,7 +682,7 @@ async function runCookSendInChild(
     if (sendResult.status !== "ok") {
       return { type: "cook-failed", stepId, detail: sendResult.output };
     }
-    if (/^\s*BLOCKED:/m.test(sendResult.value)) {
+    if (sendResult.value.trimStart().startsWith("BLOCKED:")) {
       return { type: "blocked", output: sendResult.value };
     }
   } catch (err) {
@@ -813,11 +869,22 @@ async function salvageReadySiblingsAfterCookEarlyExit(
   });
 
   if (decision.type === "implemented") {
-    setCurrentRankStepIds(session, waveStepIds);
-    setCurrentRankStep(session, waveStepIds[0]);
+    const mergedStepIds = listMergedWaveStepIds(session, waveStepIds, decision.stepIds);
+    setCurrentRankStepIds(session, mergedStepIds);
+    setCurrentRankStep(session, mergedStepIds[0]);
     saveSession(harnessConfig, session);
   }
   return decision;
+}
+
+function listMergedWaveStepIds(
+  session: SessionState,
+  waveStepIds: readonly string[],
+  fallback: readonly string[],
+): string[] {
+  const merged = new Set(session.mergedRankStepIds ?? []);
+  const inWave = waveStepIds.filter((stepId) => merged.has(stepId));
+  return inWave.length > 0 ? inWave : [...fallback];
 }
 
 function mapMergeOutcomeToCookOutcome(
@@ -981,8 +1048,9 @@ async function runParallelCooks(
     childByStep.set(stepId, { path: child.path, cook: createCook(child.path, stepId) });
   }
 
-  const sendOutcomes = await Promise.all(
-    [...childByStep.entries()].map(async ([stepId, { path, cook }]) => {
+  const childEntries = [...childByStep.entries()];
+  const sendSettled = await Promise.allSettled(
+    childEntries.map(async ([stepId, { path, cook }]) => {
       try {
         return await runCookSendInChild(
           harnessConfig,
@@ -1010,6 +1078,36 @@ async function runParallelCooks(
       }
     }),
   );
+
+  const sendOutcomes: CookSendOutcome[] = [];
+  let firstProviderFatal: unknown;
+  for (let index = 0; index < sendSettled.length; index++) {
+    const settled = sendSettled[index]!;
+    if (settled.status === "fulfilled") {
+      sendOutcomes.push(settled.value);
+      continue;
+    }
+    const reason: unknown = settled.reason;
+    if (classifyFailure(reason) === "provider-fatal") {
+      if (firstProviderFatal === undefined) {
+        firstProviderFatal = reason;
+      }
+      continue;
+    }
+    const stepId = childEntries[index]![0];
+    const detail = reason instanceof Error ? reason.message : String(reason);
+    await enqueueWorktreeOp(session.sessionId, async () => {
+      appendRecoveryNotes(
+        session,
+        `Rank ${logLabel} failed for step "${stepId}": ${detail}`,
+      );
+      saveSession(harnessConfig, session);
+    });
+    sendOutcomes.push({ type: "cook-failed", stepId, detail });
+  }
+  if (firstProviderFatal !== undefined) {
+    throw firstProviderFatal;
+  }
 
   const failedSendOutcomes = sendOutcomes.filter((sendOutcome) => sendOutcome.type !== "send-done");
   if (failedSendOutcomes.length > 0) {
@@ -1156,8 +1254,9 @@ async function runRankWave(
   );
   const outcome = mapMergeOutcomeToCookOutcome(mergeOutcome, readyToMerge);
   if (outcome.type === "implemented") {
-    setCurrentRankStepIds(session, waveStepIds);
-    setCurrentRankStep(session, waveStepIds[0]);
+    const mergedStepIds = listMergedWaveStepIds(session, waveStepIds, outcome.stepIds);
+    setCurrentRankStepIds(session, mergedStepIds);
+    setCurrentRankStep(session, mergedStepIds[0]);
     saveSession(harnessConfig, session);
   }
   return outcome;
@@ -1187,6 +1286,8 @@ export async function runParallelImplementRank(
   clearReconciledRankSteps(session, waveStepIds);
   clearMergedRankSteps(session, waveStepIds);
   resetMergeAuditNotes(session);
+  delete session.mergeAuditFixAttempts;
+  delete session.parentAuditFixAttempts;
   saveSession(harnessConfig, session);
 
   return runRankWave(

@@ -103,6 +103,32 @@ async function runTransportRetrySelfcheck(): Promise<void> {
 
     const persisted = loadSession(config);
     assert(persisted?.phase === "recovery", "recovery phase should persist");
+
+    const escalated = initSession(config, "escalation spec");
+    const recoverySnapshot = () => escalated.recovery;
+    escalateTransportExhaustion(config, escalated, "first intent", "continue-rank", { stepId: "step-a" });
+    assert(recoverySnapshot()?.attempts === 1, "first escalation should start attempts at 1");
+    assert(recoverySnapshot()?.cause === "transport", "escalation cause should be transport");
+    assert(recoverySnapshot()?.stepId === "step-a", "escalation should record stepId");
+
+    escalateTransportExhaustion(config, escalated, "same intent", "continue-rank");
+    assert(recoverySnapshot()?.attempts === 2, "same intent+cause should increment attempts");
+    assert(recoverySnapshot()?.stepId === "step-a", "stepId should be preserved when not provided");
+
+    escalateTransportExhaustion(config, escalated, "same intent again", "continue-rank");
+    assert(recoverySnapshot()?.attempts === 3, "third same-intent escalation should increment to 3");
+    assert(
+      recoverySnapshot()?.madeProgress === false,
+      "same intent without progress should keep madeProgress false",
+    );
+
+    escalateTransportExhaustion(config, escalated, "fresh intent", "replan");
+    assert(recoverySnapshot()?.intent === "replan", "fresh intent should overwrite stale recovery intent");
+    assert(recoverySnapshot()?.attempts === 1, "fresh intent should restart attempts at 1");
+    assert(
+      recoverySnapshot()?.madeProgress === false,
+      "fresh intent should reset madeProgress",
+    );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

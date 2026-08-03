@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { ProviderCapabilities } from "../agents/provider.js";
 import {
   formatDishesList,
@@ -10,6 +11,7 @@ import {
   listProbeSummaries,
   loadProbe,
   probeHarnessRelativePath,
+  probePathFor,
   readCurrentProbeId,
 } from "../probe/probe-state.js";
 import type { ProbePhase, ProbeSessionState } from "../types/probe.js";
@@ -57,6 +59,14 @@ export function toProbeListRows(summaries: ProbeSummary[]): ProbeListRow[] {
   }));
 }
 
+function formatBriefCell(brief: string | undefined): string {
+  if (!brief) {
+    return "-";
+  }
+  const firstLine = brief.split(/\r?\n/, 1)[0] ?? "";
+  return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+}
+
 export function formatProbesList(rows: ProbeListRow[]): string {
   if (rows.length === 0) {
     return "(no probes)";
@@ -66,7 +76,7 @@ export function formatProbesList(rows: ProbeListRow[]): string {
     .map((row) => {
       const marker = row.isCurrent ? "* " : "  ";
       const phase = row.phase ?? "-";
-      const brief = row.brief ?? "-";
+      const brief = formatBriefCell(row.brief);
       const mtime = new Date(row.mtimeMs).toISOString();
       return [
         `${marker}${row.id}`,
@@ -76,6 +86,22 @@ export function formatProbesList(rows: ProbeListRow[]): string {
       ].join("  ");
     })
     .join("\n");
+}
+
+function resolveFindingsPath(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+): string | undefined {
+  if (probe.findingsPath) {
+    return probe.findingsPath;
+  }
+  const relative = probeHarnessRelativePath(config, probe.probeId, "FINDINGS.md");
+  if (probe.phase === "done" || probe.phase === "synthesize") {
+    return relative;
+  }
+  return existsSync(probePathFor(config, probe.probeId, "FINDINGS.md"))
+    ? relative
+    : undefined;
 }
 
 export function buildProbeStatusSummary(
@@ -89,8 +115,7 @@ export function buildProbeStatusSummary(
     anglesPlanned: probe.angles?.length ?? 0,
     anglesCompleted: probe.completedAngleIds?.length ?? 0,
     anglesBlocked: probe.blockedAngleIds?.length ?? 0,
-    findingsPath:
-      probe.findingsPath ?? probeHarnessRelativePath(config, probeId, "FINDINGS.md"),
+    findingsPath: resolveFindingsPath(config, probe),
     briefPath: probeHarnessRelativePath(config, probeId, "BRIEF.md"),
     sessionPath: probeHarnessRelativePath(config, probeId, "session.json"),
   };

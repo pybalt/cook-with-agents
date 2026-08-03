@@ -13,6 +13,7 @@ import {
   ensureTreesRootDir,
   isPathInsideDishSession,
   isRegisteredWorktreePath,
+  normalizeForCompare,
   parentBranchName,
   parentWorktreePath,
   worktreeHasGitMarker,
@@ -103,7 +104,7 @@ function releaseBranchHolderOrThrow(
   targetPath: string,
 ): void {
   const holder = worktreePathHoldingBranch(listWorktrees(git, sourceCheckout), branch);
-  if (holder === null || holder === resolve(targetPath)) {
+  if (holder === null || normalizeForCompare(holder) === normalizeForCompare(targetPath)) {
     return;
   }
   if (isPathInsideDishSession(dishSessionDir, holder)) {
@@ -181,6 +182,21 @@ export function ensureParentWorktree(
   return { path, branch };
 }
 
+export function ensureRecordedParentWorktree(
+  ctx: WorktreeContext,
+  recordedPath: string | null | undefined,
+  git: GitRunner = createProcessGitRunner(),
+): ParentWorktreeRef {
+  const resolved = resolveContext(ctx);
+  if (recordedPath) {
+    const candidate = resolve(recordedPath);
+    if (isWorktreeUsable(git, resolved.sourceCheckout, candidate)) {
+      return { path: candidate, branch: parentBranchName(resolved.sessionId) };
+    }
+  }
+  return ensureParentWorktree(resolved, git);
+}
+
 function revParse(git: GitRunner, cwd: string, ref: string): string {
   return runGitOrThrow(git, cwd, ["rev-parse", ref]).stdout.trim();
 }
@@ -217,7 +233,13 @@ export function rebaseChildOntoParentIfStale(
     return "rebased";
   }
 
-  runGitBestEffort(git, child.path, ["rebase", "--abort"]);
+  const abortResult = runGitBestEffort(git, child.path, ["rebase", "--abort"]);
+  if (abortResult.exitCode !== 0) {
+    throw new WorktreeMergeRecoveryError(
+      child.path,
+      `rebase --abort failed for step "${stepId}" after a conflicted rebase onto "${parent.branch}"; the child may be mid-rebase on a detached HEAD: ${abortResult.stderr.trim() || "unknown error"}`,
+    );
+  }
   throw new WorktreeRebaseConflictError(stepId, child.path, parent.branch);
 }
 

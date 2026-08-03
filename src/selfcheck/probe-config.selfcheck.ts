@@ -156,6 +156,14 @@ function runProbeConfigSelfcheck(): void {
       assert(defaultCfg.maxParallelForagers === 4, "default maxParallelForagers should be 4");
       assert(defaultCfg.maxBurners === 2, "default maxBurners should be 2");
       assert(defaultCfg.maxBurnerIterations === 5, "default maxBurnerIterations should be 5");
+      assert(
+        defaultCfg.testCommands.length === 0,
+        "investigate without --test or file tests must not fabricate npm test",
+      );
+      assert(
+        defaultCfg.platingCourses.length === 0,
+        "investigate without --test or file tests should have no plating courses",
+      );
     } finally {
       rmSync(defaultDir, { recursive: true, force: true });
     }

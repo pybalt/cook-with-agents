@@ -276,7 +276,7 @@ Interrupted dishes (dead lock-holder PID, transport exhaustion) reclaim stale `k
 
 ### Reclaiming the lock
 
-`kitchen.lock` v2 records `ownerToken`, `pid`, `cwd`, `startedAt`, and `heartbeatAt`. A dead holder PID is reclaimed automatically. When the holder PID is still live but the heartbeat is stale, the challenger requests cooperative shutdown; pass `--takeover-stale` to become owner once that shutdown clears the stale entry. A live holder with a fresh heartbeat is never stolen, even with `--takeover-stale`.
+`kitchen.lock` v2 records `ownerToken`, `pid`, `cwd`, `startedAt`, and `heartbeatAt`; both the dish loop and the probe loop heartbeat while they hold it. A dead holder PID is reclaimed automatically. When the holder PID is still live but the heartbeat is stale, the challenger requests cooperative shutdown (POSIX SIGTERM with a grace wait); pass `--takeover-stale` to become owner once that shutdown clears the stale entry. On Windows there is no cooperative signal: without `--takeover-stale` the challenger fails fast with a lock-held error, and with it the stale holder is force-terminated. A live holder with a fresh heartbeat is never stolen, even with `--takeover-stale`.
 
 ## Writing good specs
 

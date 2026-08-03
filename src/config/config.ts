@@ -117,6 +117,38 @@ function parseMaxBurnerIterations(value: unknown, source: string): number {
   return value;
 }
 
+function parseMaxIterations(value: unknown, source: string): number {
+  if (value === undefined) return 30;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`${source} maxIterations must be an integer >= 1`);
+  }
+  return value;
+}
+
+function parseMaxFixAttemptsPerSlice(value: unknown, source: string): number {
+  if (value === undefined) return 5;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`${source} maxFixAttemptsPerSlice must be an integer >= 1`);
+  }
+  return value;
+}
+
+function parseSessionTtlDays(value: unknown, source: string): number {
+  if (value === undefined) return 15;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`${source} sessionTtlDays must be an integer >= 1`);
+  }
+  return value;
+}
+
+function parseMaxSessions(value: unknown, source: string): number {
+  if (value === undefined) return 20;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`${source} maxSessions must be an integer >= 1`);
+  }
+  return value;
+}
+
 function parseProviderId(value: unknown): GrillConfig["provider"] {
   if (value === undefined) return undefined;
   if (value === "cursor") return "cursor";
@@ -128,6 +160,9 @@ function parseProviderId(value: unknown): GrillConfig["provider"] {
 
 function parseModelArg(value: string): ModelConfig {
   const [id, ...paramParts] = value.split(":");
+  if (!id || !id.trim()) {
+    throw new Error("Model id must not be empty (check --chef/--cook/--forager values)");
+  }
   if (paramParts.length === 0) {
     return { id };
   }
@@ -230,9 +265,14 @@ export function parseArgs(argv: string[]): {
         testCommands.push(parts.join(" "));
         break;
       }
-      case "--max-iterations":
-        maxIterations = Number(argv[++i]);
+      case "--max-iterations": {
+        const value = Number(argv[++i]);
+        if (!Number.isInteger(value) || value < 1) {
+          throw new Error("--max-iterations must be an integer >= 1");
+        }
+        maxIterations = value;
         break;
+      }
       case "--max-parallel-steps":
         maxParallelSteps = Number(argv[++i]);
         break;
@@ -242,9 +282,14 @@ export function parseArgs(argv: string[]): {
       case "--max-burners":
         maxBurners = Number(argv[++i]);
         break;
-      case "--brief-file":
-        briefFile = resolve(argv[++i] ?? "");
+      case "--brief-file": {
+        const value = argv[++i];
+        if (!value) {
+          throw new Error("--brief-file requires a path");
+        }
+        briefFile = value;
         break;
+      }
       case "--dish":
         if (statusKind === "probe") {
           throw new Error("status accepts --dish or --probe, not both");
@@ -297,6 +342,20 @@ export function parseArgs(argv: string[]): {
           }
           break;
         }
+        if (
+          (command === "wait" || command === "integrate") &&
+          dishId === undefined
+        ) {
+          dishId = arg;
+          break;
+        }
+        if (
+          command === "dishes" ||
+          command === "probes" ||
+          command === "status"
+        ) {
+          throw new Error(`cook ${command}: unexpected argument "${arg}"`);
+        }
         spec = spec ? `${spec} ${arg}` : arg;
     }
   }
@@ -341,7 +400,11 @@ export function resolveInvestigateBrief(input: {
     if (!existsSync(briefFile)) {
       throw new Error(`--brief-file not found: ${briefFile}`);
     }
-    return readFileSync(briefFile, "utf8");
+    const contents = readFileSync(briefFile, "utf8");
+    if (!contents.trim()) {
+      throw new Error(`--brief-file is empty: ${briefFile}`);
+    }
+    return contents;
   }
   return positional;
 }
@@ -366,10 +429,28 @@ export function parseTestCommandArgv(command: string): string[] {
     let token = "";
     const ch = command[i]!;
 
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
+    if (ch === "'") {
       i++;
-      while (i < command.length && command[i] !== quote) {
+      while (i < command.length && command[i] !== "'") {
+        token += command[i]!;
+        i++;
+      }
+      if (i >= command.length) {
+        throw new Error("Unclosed quote in testCommand");
+      }
+      i++;
+    } else if (ch === '"') {
+      i++;
+      while (i < command.length && command[i] !== '"') {
+        if (
+          command[i] === "\\" &&
+          i + 1 < command.length &&
+          (command[i + 1] === '"' || command[i + 1] === "\\")
+        ) {
+          token += command[i + 1]!;
+          i += 2;
+          continue;
+        }
         token += command[i]!;
         i++;
       }
@@ -379,9 +460,6 @@ export function parseTestCommandArgv(command: string): string[] {
       i++;
     } else {
       while (i < command.length && !/\s/.test(command[i]!)) {
-        if (command[i] === "\\" && i + 1 < command.length) {
-          i++;
-        }
         token += command[i]!;
         i++;
       }
@@ -411,6 +489,32 @@ export function resolveTestCommands(input: {
     return input.fileTestCommands;
   }
   return [input.fileTestCommand ?? "npm test"];
+}
+
+function resolveInvestigateTestCommands(input: {
+  cliTestCommands: string[];
+  fileTestCommand?: string;
+  fileTestCommands?: string[];
+  filePlatingCourses?: PlatingCourseSpec[];
+}): string[] {
+  if (input.cliTestCommands.length > 0) {
+    return input.cliTestCommands;
+  }
+  if (input.fileTestCommands && input.fileTestCommands.length > 0) {
+    return input.fileTestCommands;
+  }
+  if (input.fileTestCommand) {
+    return [input.fileTestCommand];
+  }
+  if (input.filePlatingCourses) {
+    return input.filePlatingCourses
+      .filter(
+        (course): course is Extract<PlatingCourseSpec, { kind: "command" }> =>
+          course.kind === "command",
+      )
+      .map((course) => course.command);
+  }
+  return [];
 }
 
 function mapTestCommandsToPlatingCourses(testCommands: string[]): PlatingCourseSpec[] {
@@ -531,9 +635,6 @@ export function validateTestCommands(testCommands: string[]): void {
 
 export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } {
   const parsed = parseArgs(argv);
-  const fileConfig = loadFileConfig(parsed.cwd);
-  const kitchenDir = fileConfig.kitchenDir ?? ".kitchen";
-  assertKitchenDirContained(parsed.cwd, kitchenDir);
 
   if (parsed.help) {
     return {
@@ -546,6 +647,10 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       spec: "",
     };
   }
+
+  const fileConfig = loadFileConfig(parsed.cwd);
+  const kitchenDir = fileConfig.kitchenDir ?? ".kitchen";
+  assertKitchenDirContained(parsed.cwd, kitchenDir);
 
   if (parsed.command === "dishes" || parsed.command === "status" || parsed.command === "probes") {
     return {
@@ -564,6 +669,40 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
   }
 
   if (parsed.command === "wait" || parsed.command === "integrate") {
+    const chef =
+      parsed.chef ??
+      fileConfig.chef ??
+      { id: "grok-4.5" };
+
+    const cook =
+      parsed.cook ??
+      fileConfig.cook ??
+      {
+        id: "composer-2.5",
+        params: [{ id: "fast", value: "false" }],
+      };
+
+    const taster = fileConfig.taster;
+    const filePlatingCourses = parseFilePlatingCourses(fileConfig.platingCourses);
+    const platingCourses = resolvePlatingCourses({
+      cliTestCommands: parsed.testCommands.length > 0 ? parsed.testCommands : undefined,
+      filePlatingCourses,
+      fileTestCommand: fileConfig.testCommand,
+      fileTestCommands: fileConfig.testCommands,
+    });
+    validatePlatingCourses(platingCourses);
+    const testCommands = deriveTestCommandsFromPlatingCourses(platingCourses);
+    validateTestCommands(testCommands);
+    const testCommand = testCommands[0]!;
+    const provider = parseProviderId(fileConfig.provider);
+    const resolvedMaxParallelSteps = parseMaxParallelSteps(
+      parsed.maxParallelSteps ?? fileConfig.maxParallelSteps,
+      parsed.maxParallelSteps !== undefined ? "--max-parallel-steps" : "config",
+    );
+    const resolvedMaxTransportRetries = parseMaxTransportRetries(
+      fileConfig.maxTransportRetries,
+      "config",
+    );
     const resolvedMaxSupervisorRestartsWithoutProgress = parseMaxSupervisorRestartsWithoutProgress(
       fileConfig.maxSupervisorRestartsWithoutProgress,
       "config",
@@ -578,10 +717,30 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       "config",
     );
     return {
-      ...defaultConfig(parsed.cwd),
       command: parsed.command,
+      chef,
+      cook,
+      taster,
       cwd: parsed.cwd,
       kitchenDir,
+      testCommand,
+      testCommands,
+      platingCourses,
+      maxIterations: parsed.maxIterations ?? parseMaxIterations(fileConfig.maxIterations, "config"),
+      maxFixAttemptsPerSlice: parseMaxFixAttemptsPerSlice(
+        fileConfig.maxFixAttemptsPerSlice,
+        "config",
+      ),
+      maxParallelSteps: resolvedMaxParallelSteps,
+      maxTransportRetries: resolvedMaxTransportRetries,
+      maxSupervisorRestartsWithoutProgress: resolvedMaxSupervisorRestartsWithoutProgress,
+      maxSupervisorRestartsWithoutPlanProgress: resolvedMaxSupervisorRestartsWithoutPlanProgress,
+      supervisorBackoffMaxMs: resolvedSupervisorBackoffMaxMs,
+      persistExecutorSession: fileConfig.persistExecutorSession ?? true,
+      sessionTtlDays: parseSessionTtlDays(fileConfig.sessionTtlDays, "config"),
+      maxSessions: parseMaxSessions(fileConfig.maxSessions, "config"),
+      apiKey: process.env.CURSOR_API_KEY ?? "",
+      provider,
       dishId: parsed.dishId,
       takeoverStale: parsed.takeoverStale,
       resume: false,
@@ -589,10 +748,6 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       dryRun: false,
       help: false,
       spec: "",
-      apiKey: process.env.CURSOR_API_KEY ?? "",
-      maxSupervisorRestartsWithoutProgress: resolvedMaxSupervisorRestartsWithoutProgress,
-      maxSupervisorRestartsWithoutPlanProgress: resolvedMaxSupervisorRestartsWithoutPlanProgress,
-      supervisorBackoffMaxMs: resolvedSupervisorBackoffMaxMs,
     };
   }
 
@@ -629,13 +784,23 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       "config",
     );
     const provider = parseProviderId(fileConfig.provider);
+    const briefFile =
+      parsed.briefFile !== undefined ? resolve(parsed.cwd, parsed.briefFile) : undefined;
     const brief =
-      parsed.resume && !parsed.spec.trim() && !parsed.briefFile
+      parsed.resume && !parsed.spec.trim() && !briefFile
         ? ""
         : resolveInvestigateBrief({
             positionalBrief: parsed.spec,
-            briefFile: parsed.briefFile,
+            briefFile,
           });
+
+    const filePlatingCourses = parseFilePlatingCourses(fileConfig.platingCourses);
+    const testCommands = resolveInvestigateTestCommands({
+      cliTestCommands: parsed.testCommands,
+      fileTestCommand: fileConfig.testCommand,
+      fileTestCommands: fileConfig.testCommands,
+      filePlatingCourses,
+    });
 
     return {
       command: "investigate",
@@ -644,11 +809,14 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       forager,
       cwd: parsed.cwd,
       kitchenDir,
-      testCommand: "npm test",
-      testCommands: parsed.testCommands.length > 0 ? parsed.testCommands : ["npm test"],
-      platingCourses: [{ kind: "command", command: "npm test" }],
-      maxIterations: parsed.maxIterations ?? fileConfig.maxIterations ?? 30,
-      maxFixAttemptsPerSlice: fileConfig.maxFixAttemptsPerSlice ?? 5,
+      testCommand: testCommands[0] ?? "",
+      testCommands,
+      platingCourses: filePlatingCourses ?? [],
+      maxIterations: parsed.maxIterations ?? parseMaxIterations(fileConfig.maxIterations, "config"),
+      maxFixAttemptsPerSlice: parseMaxFixAttemptsPerSlice(
+        fileConfig.maxFixAttemptsPerSlice,
+        "config",
+      ),
       maxParallelSteps: parseMaxParallelSteps(
         parsed.maxParallelSteps ?? fileConfig.maxParallelSteps,
         parsed.maxParallelSteps !== undefined ? "--max-parallel-steps" : "config",
@@ -658,13 +826,14 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       maxBurnerIterations: resolvedMaxBurnerIterations,
       maxTransportRetries: parseMaxTransportRetries(fileConfig.maxTransportRetries, "config"),
       persistExecutorSession: fileConfig.persistExecutorSession ?? true,
-      sessionTtlDays: fileConfig.sessionTtlDays ?? 15,
-      maxSessions: fileConfig.maxSessions ?? 20,
+      sessionTtlDays: parseSessionTtlDays(fileConfig.sessionTtlDays, "config"),
+      maxSessions: parseMaxSessions(fileConfig.maxSessions, "config"),
       apiKey,
       provider,
       resume: parsed.resume,
       probeId: parsed.resumeSessionId,
-      briefFile: parsed.briefFile,
+      briefFile,
+      takeoverStale: parsed.takeoverStale,
       force: parsed.force,
       dryRun: parsed.dryRun,
       help: false,
@@ -735,17 +904,19 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     testCommand,
     testCommands,
     platingCourses,
-    maxIterations: parsed.maxIterations ?? fileConfig.maxIterations ?? 30,
-    maxFixAttemptsPerSlice:
-      fileConfig.maxFixAttemptsPerSlice ?? 5,
+    maxIterations: parsed.maxIterations ?? parseMaxIterations(fileConfig.maxIterations, "config"),
+    maxFixAttemptsPerSlice: parseMaxFixAttemptsPerSlice(
+      fileConfig.maxFixAttemptsPerSlice,
+      "config",
+    ),
     maxParallelSteps: resolvedMaxParallelSteps,
     maxTransportRetries: resolvedMaxTransportRetries,
     maxSupervisorRestartsWithoutProgress: resolvedMaxSupervisorRestartsWithoutProgress,
     maxSupervisorRestartsWithoutPlanProgress: resolvedMaxSupervisorRestartsWithoutPlanProgress,
     supervisorBackoffMaxMs: resolvedSupervisorBackoffMaxMs,
     persistExecutorSession: fileConfig.persistExecutorSession ?? true,
-    sessionTtlDays: fileConfig.sessionTtlDays ?? 15,
-    maxSessions: fileConfig.maxSessions ?? 20,
+    sessionTtlDays: parseSessionTtlDays(fileConfig.sessionTtlDays, "config"),
+    maxSessions: parseMaxSessions(fileConfig.maxSessions, "config"),
     apiKey,
     provider,
     resume: parsed.resume,
@@ -828,11 +999,16 @@ Options:
                                          reclaim the lock after grace if still hung. Without
                                          this flag, a second cook exits without stealing a live
                                          lock (default: false).
+      --dish                           status: show the CURRENT dish summary
+      --probe                          status: show the CURRENT_PROBE summary
   -h, --help
 
 Plating commands (--test / config testCommand / testCommands):
   Commands are argv token lists, not shell scripts. cook spawns them with shell: false.
   Do not use shell syntax: &&, |, >, <, redirects, or env-var prefixes.
+  Backslashes are literal in unquoted tokens (Windows paths pass through as-is, e.g.
+  --test C:\\scripts\\run.cmd). Quote paths containing spaces. Inside double quotes,
+  \" and \\ are escapes; single quotes are fully literal.
   Repeat --test to run multiple plating courses in order (stop on first failure).
   CLI --test flags override config command courses when any --test is passed and preserve
   config taster courses; otherwise config platingCourses, testCommands (or lone testCommand)
@@ -841,8 +1017,9 @@ Plating commands (--test / config testCommand / testCommands):
   npm run cook -- "spec" --test npm run typecheck --test npm test
 
 Windows:
-  npm and .cmd shims may fail direct spawn; cook retries via cmd /c <command> <args...>.
-  That recovery path is still not a full shell language — same argv rules apply.
+  npm and .cmd shims may fail direct spawn; cook retries via cmd.exe /d /s /c with a
+  fully quoted command line. That recovery path is still not a full shell language —
+  same argv rules apply (backslashes literal unquoted; quote paths with spaces).
 
 Resume:
   --resume continues from the saved phase in session.json when safe:
@@ -861,7 +1038,6 @@ Dishes:
                      Service summary
   cook integrate [dishId]
                      Merge a finished dish parent worktree into the original checkout
-                     (not yet implemented)
 
 Probes:
   cook investigate "<brief>"
@@ -876,9 +1052,12 @@ Probes:
   cook investigate --brief-file <path>
                      Same as positional brief; use on Windows cmd where $(cat ...) fails.
                      Pass a positional brief or --brief-file, not both.
-  cook investigate --resume [probeId]
+  cook investigate --resume [probeId] [--force]
                      Resume .kitchen/CURRENT_PROBE, or set CURRENT_PROBE to probeId
-                     then resume (id must be safe and exist)
+                     then resume (id must be safe and exist). Resumes from the saved
+                     phase; a done probe prints its findings path and exits 0. A failed
+                     probe exits non-zero unless --force is passed. --force on any
+                     non-done probe tears down burner sandboxes and replans angles.
   cook probes        List probes under .kitchen/probes/ (id, mtime, phase); marks
                      CURRENT_PROBE
   cook status --probe
@@ -899,6 +1078,8 @@ Process lock:
   Use --takeover-stale to become owner after cooperative shutdown clears a stale
   hung holder (holder PID exited after grace). A live holder PID after grace is
   never stolen, even with --takeover-stale.
+  On Windows a stale-lock takeover force-terminates the holder process (no
+  cooperative signal); on POSIX the holder receives SIGTERM with a grace wait.
 
 Environment:
   CURSOR_API_KEY                         Required for cook runs and investigate (not
@@ -920,7 +1101,8 @@ Config file (optional): cook.config.json or .cook.config.json in --cwd
   cook), provider (default cursor), kitchenDir (default .kitchen), testCommand, testCommands,
   platingCourses, maxIterations, maxFixAttemptsPerSlice, maxParallelSteps (default 4),
   maxParallelForagers (default 4), maxBurners (default 2), maxBurnerIterations (default 5),
-  maxTransportRetries (default 3), maxSupervisorRestartsWithoutProgress (default 5),
+  maxTransportRetries (default 3), maxSupervisorRestartsWithoutProgress (default 5;
+  0 = never restart — the first non-settled exit stops the wait),
   maxSupervisorRestartsWithoutPlanProgress (default 10; stops a dish that keeps
   iterating without completing a plan step), supervisorBackoffMaxMs (optional cap on
   wait transport backoff), persistExecutorSession, sessionTtlDays, maxSessions

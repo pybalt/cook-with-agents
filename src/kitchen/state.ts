@@ -1,4 +1,5 @@
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,6 +14,12 @@ import { parsePlanDag } from "../dag/index.js";
 import type { GrillConfig, RecoveryState, SessionState, Verdict } from "../types/types.js";
 import { isValidPlatingCheckpoint } from "../plating/plating-checkpoint.js";
 import { redactSecrets, serializeSessionState } from "./secrets.js";
+import { writeFileAtomic } from "./service-summary.js";
+import {
+  createProcessGitRunner,
+  dishTreesRoot,
+  runGitBestEffort,
+} from "./worktrees/index.js";
 
 const CURRENT_POINTER = "CURRENT";
 const DISHES_DIR = "dishes";
@@ -116,7 +123,7 @@ export function readCurrentSessionId(config: GrillConfig): string | null {
 export function writeCurrentSessionId(config: GrillConfig, sessionId: string): void {
   assertSafeSessionId(sessionId);
   ensureHarnessDir(config);
-  writeFileSync(currentPointerPath(config), `${sessionId}\n`);
+  writeFileAtomic(currentPointerPath(config), `${sessionId}\n`);
 }
 
 export function pathFor(config: GrillConfig, sessionId: string, name: string): string {
@@ -167,12 +174,15 @@ export function listSessionSummaries(config: GrillConfig): SessionSummary[] {
     let serviceSummaryPath: string | undefined;
     let currentRankId: string | undefined;
     if (existsSync(sessionPath)) {
-      const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
-      phase = state.phase;
-      lastVerdict = state.lastVerdict;
-      parentWorktreePath = state.parentWorktreePath;
-      serviceSummaryPath = state.serviceSummaryPath;
-      currentRankId = state.currentRankId;
+      try {
+        const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
+        phase = state.phase;
+        lastVerdict = state.lastVerdict;
+        parentWorktreePath = state.parentWorktreePath;
+        serviceSummaryPath = state.serviceSummaryPath;
+        currentRankId = state.currentRankId;
+      } catch {
+      }
     }
     return {
       id: entry.id,
@@ -217,6 +227,44 @@ export function listSessions(config: GrillConfig): SessionEntry[] {
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
 }
 
+function removeSessionGitArtifacts(config: GrillConfig, sessionId: string, sessionPath: string): void {
+  const git = createProcessGitRunner();
+  const treesRoot = resolve(dishTreesRoot(sessionPath));
+  try {
+    const listed = runGitBestEffort(git, config.cwd, ["worktree", "list", "--porcelain"]);
+    if (listed.exitCode === 0) {
+      const paths = listed.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => resolve(line.slice("worktree ".length).trim()))
+        .filter((path) => path === treesRoot || path.startsWith(`${treesRoot}${sep}`));
+      for (const path of paths) {
+        try {
+          runGitBestEffort(git, config.cwd, ["worktree", "remove", "--force", path]);
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  try {
+    const listed = runGitBestEffort(git, config.cwd, ["branch", "--list", `dish/${sessionId}/*`]);
+    if (listed.exitCode === 0) {
+      const names = listed.stdout
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\*?\s*/, "").trim())
+        .filter(Boolean);
+      for (const name of names) {
+        try {
+          runGitBestEffort(git, config.cwd, ["branch", "-D", name]);
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+}
+
 export function pruneSessions(
   config: GrillConfig,
   protectId?: string | null,
@@ -240,6 +288,7 @@ export function pruneSessions(
     if (isProtected(entry.id)) continue;
     if (now - entry.mtimeMs <= ttlMs) continue;
     assertPathInsideRoot(root, entry.path);
+    removeSessionGitArtifacts(config, entry.id, entry.path);
     rmSync(entry.path, { recursive: true, force: true });
     deleted.push(entry.id);
   }
@@ -249,6 +298,7 @@ export function pruneSessions(
     const victim = remaining.find((s) => !isProtected(s.id));
     if (!victim) break;
     assertPathInsideRoot(root, victim.path);
+    removeSessionGitArtifacts(config, victim.id, victim.path);
     rmSync(victim.path, { recursive: true, force: true });
     deleted.push(victim.id);
     remaining = listSessions(config);
@@ -266,9 +316,18 @@ export function loadSessionById(config: GrillConfig, sessionId: string): Session
   assertSafeSessionId(sessionId);
   const sessionPath = pathFor(config, sessionId, "session.json");
   if (!existsSync(sessionPath)) return null;
-  const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState & {
+  let state: SessionState & {
     executorAgentId?: string;
   };
+  try {
+    state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState & {
+      executorAgentId?: string;
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log(config, null, `session.json for dish ${sessionId} is corrupt (${detail}) — cannot load`);
+    return null;
+  }
   if (state.executorAgentId !== undefined) {
     delete state.executorAgentId;
   }
@@ -308,7 +367,7 @@ export function saveSession(config: GrillConfig, session: SessionState): void {
   ensureHarnessDir(config);
   mkdirSync(sessionDir(config, session.sessionId), { recursive: true });
   session.updatedAt = new Date().toISOString();
-  writeFileSync(
+  writeFileAtomic(
     pathFor(config, session.sessionId, "session.json"),
     serializeSessionState(session),
   );
@@ -655,11 +714,16 @@ export function clearRankTracking(session: SessionState): void {
 }
 
 export function appendRecoveryNotes(session: SessionState, note: string): void {
-  session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
+  const safeNote = redactSecrets(note);
+  session.recoveryNotes = session.recoveryNotes
+    ? `${session.recoveryNotes}\n${safeNote}`
+    : safeNote;
 }
 
 export function setSessionRecovery(session: SessionState, recovery: RecoveryState): void {
-  session.recovery = recovery;
+  session.recovery = recovery.stepId
+    ? { ...recovery, stepId: redactSecrets(recovery.stepId) }
+    : recovery;
 }
 
 export function clearSessionRecovery(session: SessionState): void {
@@ -670,12 +734,18 @@ export function clearSessionRecovery(session: SessionState): void {
 
 export { clearPlatingCheckpoint, invalidatePlatingCheckpoint } from "../plating/plating-checkpoint.js";
 
+const FAKE_MERGE_AUDIT_SCOPE_HEADER = /^\[(child|parent|rebase):[^\]\n]+\]$/gm;
+
+function sanitizeMergeAuditNoteBody(note: string): string {
+  return note.replace(FAKE_MERGE_AUDIT_SCOPE_HEADER, (line) => `(${line.slice(1, -1)})`);
+}
+
 export function appendMergeAuditNotes(
   session: SessionState,
   label: string,
   note: string,
 ): void {
-  const entry = `[${label}]\n${note.trim()}`;
+  const entry = `[${label}]\n${sanitizeMergeAuditNoteBody(redactSecrets(note.trim()))}`;
   session.mergeAuditNotes = session.mergeAuditNotes
     ? `${session.mergeAuditNotes}\n\n${entry}`
     : entry;
@@ -720,6 +790,5 @@ export function log(config: GrillConfig, session: SessionState | null, message: 
   const dir = sessionDir(config, session.sessionId);
   if (!existsSync(dir)) return;
   const logPath = pathFor(config, session.sessionId, "run.log");
-  const prev = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
-  writeFileSync(logPath, prev + line);
+  appendFileSync(logPath, line);
 }

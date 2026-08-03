@@ -106,7 +106,13 @@ export function integrateParentIntoSourceCheckout(
     };
   }
 
-  abortMergeIfNeeded(git, sourceCheckout);
+  if (mergeInProgress(git, sourceCheckout)) {
+    return {
+      status: "error",
+      message:
+        "Source checkout has a merge in progress — resolve it or run `git merge --abort` yourself before running `cook integrate`",
+    };
+  }
 
   const status = runGitBestEffort(git, sourceCheckout, ["status", "--porcelain"]);
   if (status.exitCode !== 0) {

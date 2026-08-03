@@ -61,14 +61,17 @@ export function escalateTransportExhaustion(
   intent?: RecoveryIntent,
   options?: { stepId?: string; courseIndex?: number },
 ): void {
-  if (intent !== undefined && session.recovery === undefined) {
+  if (intent !== undefined) {
+    const existing = session.recovery;
+    const sameFailure =
+      existing !== undefined && existing.intent === intent && existing.cause === "transport";
     setSessionRecovery(session, {
       intent,
       cause: "transport",
-      stepId: options?.stepId,
-      courseIndex: options?.courseIndex,
-      attempts: 0,
-      madeProgress: false,
+      stepId: options?.stepId ?? existing?.stepId,
+      courseIndex: options?.courseIndex ?? existing?.courseIndex,
+      attempts: sameFailure ? existing.attempts + 1 : 1,
+      madeProgress: sameFailure ? existing.madeProgress : false,
     });
   }
   session.phase = "recovery";

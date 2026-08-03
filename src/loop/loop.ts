@@ -41,6 +41,8 @@ import {
   saveSession,
   setSessionRecovery,
   clearSessionRecovery,
+  setCurrentRankStep,
+  setCurrentRankStepIds,
   clearPlatingCheckpoint,
   invalidatePlatingCheckpoint,
   completeCurrentPlanSlice,
@@ -95,6 +97,7 @@ import {
   runParallelContinueRank,
   runParallelFixRank,
   runParallelImplementRank,
+  runParentAuditForWave,
   scrubOrphanRankChildren,
   selectParallelReadyWave,
   teardownRankChildren,
@@ -103,6 +106,7 @@ import {
 import { handleWidth1CookOutcome, escalateMergeAuditFixAttempts } from "./width1-cook-outcome.js";
 
 const SIGNAL_EXIT_CODE = 130;
+const PLATING_CHECKPOINT_OUTPUT_LIMIT = 20_000;
 
 const runTestsChildJs = fileURLToPath(new URL("../plating/run-tests-child.js", import.meta.url));
 const runTestsChildTs = fileURLToPath(new URL("../plating/run-tests-child.ts", import.meta.url));
@@ -246,7 +250,9 @@ async function runPlatingWithCheckpoint(
             entry.index,
             entry.courseId,
             entry.exitCode,
-            entry.output,
+            entry.output.length > PLATING_CHECKPOINT_OUTPUT_LIMIT
+              ? `${entry.output.slice(0, PLATING_CHECKPOINT_OUTPUT_LIMIT)}… (truncated)`
+              : entry.output,
           );
           saveSession(harnessConfig, session);
         },
@@ -529,7 +535,7 @@ async function runRankWithChildFixLoop(
     return true;
   }
 
-  let mergeAuditFixAttempts = 0;
+  let mergeAuditFixAttempts = session.mergeAuditFixAttempts ?? 0;
   let firstPass = true;
 
   let outcome =
@@ -580,6 +586,7 @@ async function runRankWithChildFixLoop(
     }
 
     mergeAuditFixAttempts += 1;
+    session.mergeAuditFixAttempts = mergeAuditFixAttempts;
     session.fixAttempts += 1;
     saveSession(config, session);
 
@@ -639,6 +646,137 @@ async function phaseReviewFix(
   return handleParentReviewFixOutcome(config, session, outcome) === "stop";
 }
 
+async function phaseParentAuditRetry(
+  config: GrillConfig,
+  session: SessionState,
+  rankDeps: RankWidth1Deps,
+  parentCook: CookPort,
+  isShutdownRequested: () => boolean,
+): Promise<"test-cycle" | "stopped"> {
+  const waveStepIds =
+    session.currentRankStepIds ?? (session.currentRankId ? [session.currentRankId] : []);
+  if (waveStepIds.length === 0) {
+    appendRecoveryNotes(
+      session,
+      "Parent audit retry requested with no active rank wave; chef replan required",
+    );
+    setSessionRecovery(session, {
+      intent: "replan",
+      cause: "operational",
+      attempts: 0,
+      madeProgress: false,
+    });
+    session.phase = "recovery";
+    saveSession(config, session);
+    return "stopped";
+  }
+
+  for (;;) {
+    if (isShutdownRequested()) return "stopped";
+
+    const outcome = await runParentAuditForWave(config, session, waveStepIds, rankDeps);
+
+    if (outcome.type === "merged") {
+      const merged = new Set(session.mergedRankStepIds ?? []);
+      const mergedStepIds = waveStepIds.filter((stepId) => merged.has(stepId));
+      const completedStepIds = mergedStepIds.length > 0 ? mergedStepIds : [...waveStepIds];
+      setCurrentRankStepIds(session, completedStepIds);
+      setCurrentRankStep(session, completedStepIds[0]);
+      session.sliceIndex = completePlanWaveSteps(config, session, completedStepIds);
+      delete session.parentAuditFixAttempts;
+      clearSessionRecovery(session);
+      saveSession(config, session);
+      log(config, session, "parent merge audit passed — wave steps marked complete");
+      return "test-cycle";
+    }
+
+    if (outcome.type === "audit-rollback") {
+      appendRecoveryNotes(
+        session,
+        `Merge audit ROLLBACK_RANK on parent for wave [${waveStepIds.join(", ")}] arrived after children merged — rollback impossible; chef replan required`,
+      );
+      setSessionRecovery(session, {
+        intent: "replan",
+        cause: "operational",
+        stepId: outcome.stepId,
+        attempts: 0,
+        madeProgress: true,
+      });
+      session.phase = "recovery";
+      saveSession(config, session);
+      log(config, session, "parent merge audit rollback post-merge — escalating to replan");
+      return "stopped";
+    }
+
+    if (outcome.type === "audit-transport-exhausted" || outcome.type === "audit-invalid-output") {
+      setSessionRecovery(session, {
+        intent: "retry-parent-audit",
+        cause: outcome.type === "audit-transport-exhausted" ? "transport" : "invalid-agent-output",
+        stepId: outcome.stepId,
+        attempts: session.recovery?.attempts ?? 0,
+        madeProgress: false,
+      });
+      session.phase = "recovery";
+      saveSession(config, session);
+      log(config, session, `parent merge audit ${outcome.type} — recovery`);
+      return "stopped";
+    }
+
+    if (outcome.type === "audit-fix" && outcome.scope === "parent") {
+      const attempts = (session.parentAuditFixAttempts ?? 0) + 1;
+      session.parentAuditFixAttempts = attempts;
+      session.fixAttempts += 1;
+      saveSession(config, session);
+
+      if (attempts >= config.maxFixAttemptsPerSlice) {
+        appendRecoveryNotes(
+          session,
+          `Parent merge audit fix attempts exhausted for wave [${waveStepIds.join(", ")}]; chef replan required`,
+        );
+        setSessionRecovery(session, {
+          intent: "replan",
+          cause: "operational",
+          stepId: outcome.stepId,
+          attempts: 0,
+          madeProgress: true,
+        });
+        session.phase = "recovery";
+        saveSession(config, session);
+        log(config, session, "parent merge audit fix cap reached — recovery");
+        return "stopped";
+      }
+
+      session.phase = "fix";
+      saveSession(config, session);
+      const fixOutcome = await runParentReviewFix(
+        config,
+        session,
+        parentCook,
+        buildMergeAuditFixPrompt(config, session, outcome.stepId),
+        { isShutdownRequested },
+      );
+      if (handleParentReviewFixOutcome(config, session, fixOutcome) === "stop") {
+        return "stopped";
+      }
+      continue;
+    }
+
+    appendRecoveryNotes(
+      session,
+      `Parent audit retry saw unexpected outcome "${outcome.type}"; chef replan required`,
+    );
+    setSessionRecovery(session, {
+      intent: "replan",
+      cause: "operational",
+      attempts: 0,
+      madeProgress: true,
+    });
+    session.phase = "recovery";
+    saveSession(config, session);
+    return "stopped";
+  }
+}
+
 function chefAgentConfig(config: GrillConfig, session: SessionState): GrillConfig {
   if (session.parentWorktreePath) {
     return configWithCwd(config, session.parentWorktreePath);
@@ -680,6 +818,8 @@ async function phasePlan(
       log(config, session, "recovery after invalid chef plan output");
       return true;
     }
+    clearSessionRecovery(session);
+    saveSession(config, session);
     log(config, session, "chef is writing the recipe");
     return false;
   } catch (err) {
@@ -787,9 +927,7 @@ async function runTestCycle(
     const testResult = platingOutcome.value;
     if (testResult.exitCode === 0) {
       clearPlatingCheckpoint(session);
-      if (session.recovery?.intent === "retry-plating") {
-        clearSessionRecovery(session);
-      }
+      clearSessionRecovery(session);
       saveSession(harnessConfig, session);
     }
     if (testResult.exitCode !== 0) {
@@ -834,6 +972,7 @@ async function runTestCycle(
       session.fixAttempts = 0;
       clearWidth1RankStep(session);
       delete session.currentStepScopeHash;
+      clearSessionRecovery(session);
       saveSession(harnessConfig, session);
       await scrubOrphanRankChildren(sourceCheckout, harnessConfig, session, rankDeps);
       log(harnessConfig, session, "chef says: send it — next course");
@@ -898,10 +1037,14 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
     dishId: options.dishId ?? options.resumeSessionId,
     takeoverStale: options.takeoverStale ?? false,
   });
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = setInterval(
-    () => harnessLock.heartbeat(),
-    HEARTBEAT_INTERVAL_MS,
-  );
+  let heartbeatLockLostWarned = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    if (harnessLock.heartbeat() || heartbeatLockLostWarned) {
+      return;
+    }
+    heartbeatLockLostWarned = true;
+    log(config, null, "kitchen lock heartbeat failed — lock file lost or taken over");
+  }, HEARTBEAT_INTERVAL_MS);
   heartbeatTimer.unref();
   const stopHeartbeatAndReleaseLock = (): void => {
     if (heartbeatTimer !== null) {
@@ -971,6 +1114,10 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
             session.phase = "fix";
             saveSession(config, session);
             log(config, session, "resuming fix-on-parent for review issues");
+          } else if (loopEntry === "parent-audit-retry") {
+            session.phase = "merge-audit";
+            saveSession(config, session);
+            log(config, session, "resuming parent merge audit for merged wave");
           } else if (loopEntry === "test-cycle") {
             log(config, session, "resuming test cycle without re-implementing");
           } else {
@@ -1015,7 +1162,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
     if (options.dryRun) {
       log(config, session, "chef is drafting the menu only — burners off");
       if (await phasePlan(config, session, ports, { logUsage: false })) {
-        return session.phase === "failed" ? 1 : 0;
+        return session.phase === "failed" || session.phase === "recovery" ? 1 : 0;
       }
       const planPath = harnessRelativePath(config, session.sessionId, "PLAN.md");
       console.log(planPath);
@@ -1147,6 +1294,9 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
             } else if (resumeRank.entry === "fix-on-parent") {
               session.phase = "fix";
               log(config, session, "recovery — resuming fix-on-parent");
+            } else if (resumeRank.entry === "parent-audit-retry") {
+              session.phase = "merge-audit";
+              log(config, session, "recovery — resuming parent merge audit");
             } else if (resumeRank.entry === "test-cycle") {
               log(config, session, "recovery — resuming test cycle");
             } else {
@@ -1249,6 +1399,26 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
             }
             throw err;
           }
+        } else if (loopEntry === "parent-audit-retry") {
+          try {
+            if (
+              (await phaseParentAuditRetry(
+                config,
+                session,
+                rankDepsWithShutdown,
+                cook,
+                () => shutdownRequested,
+              )) === "stopped"
+            ) {
+              return dishStopExitCode(session, shutdownRequested);
+            }
+          } catch (err) {
+            if (shutdownRequested) return SIGNAL_EXIT_CODE;
+            if (failDishOnUnrecoverableRankError(config, session, "parent audit retry", err)) {
+              return dishStopExitCode(session, shutdownRequested);
+            }
+            throw err;
+          }
         }
 
         const afterImplement = shutdownExitIfRequested(shutdownRequested);
@@ -1286,8 +1456,17 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       }
     } finally {
       removeSignalHandlers();
-      await Promise.all([...activeChildCooks].map((childToClose) => childToClose.close()));
-      await cook.close();
+      const closeResults = await Promise.allSettled([
+        ...[...activeChildCooks].map((childToClose) => childToClose.close()),
+        cook.close(),
+      ]);
+      for (const result of closeResults) {
+        if (result.status === "rejected") {
+          const detail =
+            result.reason instanceof Error ? result.reason.message : String(result.reason);
+          log(config, session, `cook close failed during cleanup: ${detail}`);
+        }
+      }
     }
   } finally {
     stopHeartbeatAndReleaseLock();

@@ -1,12 +1,18 @@
+import { ProviderFatalError } from "../agents/errors.js";
 import {
   buildForagerCodebasePrompt,
   buildForagerWebPrompt,
 } from "../prompts/prompts.js";
 import type { ForagerSpec, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig } from "../types/types.js";
+import {
+  redactAngleReportOnDisk,
+  type ArtifactWriteResult,
+} from "./findings-format.js";
 import { probeHarnessRelativePath } from "./probe-state.js";
 import {
   parseForageVerdict,
+  ProbeTransportExhaustedError,
   type ForagerPoolPorts,
 } from "./probe-ports.js";
 
@@ -25,6 +31,44 @@ function maxParallelForagers(config: GrillConfig): number {
 
 function findingRelativePath(config: GrillConfig, probeId: string, angleId: string): string {
   return probeHarnessRelativePath(config, probeId, `findings/${angleId}.md`);
+}
+
+function rethrowIfFatal(err: unknown): void {
+  if (err instanceof ProviderFatalError || err instanceof ProbeTransportExhaustedError) {
+    throw err;
+  }
+}
+
+function blockedOutcome(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ForagerPoolPorts,
+  angleId: string,
+  reason: string,
+): AngleRunOutcome {
+  if (redactAngleReportOnDisk(config, probe, angleId)) {
+    ports.logProbe(config, probe, `forager ${angleId} left a partial report — redacted on disk`);
+  }
+  return { angleId, status: "blocked", reason };
+}
+
+function logReportTrimNote(
+  config: GrillConfig,
+  probe: ProbeSessionState,
+  ports: ForagerPoolPorts,
+  angleId: string,
+  written: ArtifactWriteResult,
+): void {
+  const notes: string[] = [];
+  if (written.strippedFencedBlocks > 0) {
+    notes.push(`stripped ${written.strippedFencedBlocks} fenced block(s)`);
+  }
+  if (written.truncatedLines > 0) {
+    notes.push(`truncated ${written.truncatedLines} line(s)`);
+  }
+  if (notes.length > 0) {
+    ports.logProbe(config, probe, `forager ${angleId} report trimmed — ${notes.join(", ")}`);
+  }
 }
 
 async function runBoundedParallel<T, R>(
@@ -93,37 +137,39 @@ async function runCodebaseOrWebAngle(
   try {
     runResult = await ports.runForager({ spec, prompt, cwd, findingPath });
   } catch (err) {
+    rethrowIfFatal(err);
     const reason = err instanceof Error ? err.message : String(err);
     ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-    return { angleId: spec.id, status: "blocked", reason };
+    return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
   const output = runResult.output.trim();
   if (!output) {
     const reason = "no agent output";
     ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-    return { angleId: spec.id, status: "blocked", reason };
+    return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
   const verdict = parseForageVerdict(output);
   if (verdict === null) {
     const reason = "missing FORAGE verdict";
     ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-    return { angleId: spec.id, status: "blocked", reason };
+    return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
   if (verdict === "BLOCKED") {
-    return { angleId: spec.id, status: "blocked", reason: "FORAGE: BLOCKED" };
+    return blockedOutcome(config, probe, ports, spec.id, "FORAGE: BLOCKED");
   }
 
   const reportBody = runResult.reportBody.trim();
   if (!reportBody) {
     const reason = "empty angle report";
     ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-    return { angleId: spec.id, status: "blocked", reason };
+    return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 
-  ports.writeAngleReport(config, probe, spec.id, reportBody);
+  const written = ports.writeAngleReport(config, probe, spec.id, reportBody);
+  logReportTrimNote(config, probe, ports, spec.id, written);
   return { angleId: spec.id, status: "completed" };
 }
 
@@ -139,14 +185,16 @@ async function runBurnerAngle(
     if (!reportBody) {
       const reason = "empty burner report";
       ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-      return { angleId: spec.id, status: "blocked", reason };
+      return blockedOutcome(config, probe, ports, spec.id, reason);
     }
-    ports.writeAngleReport(config, probe, spec.id, reportBody);
+    const written = ports.writeAngleReport(config, probe, spec.id, reportBody);
+    logReportTrimNote(config, probe, ports, spec.id, written);
     return { angleId: spec.id, status: "completed" };
   } catch (err) {
+    rethrowIfFatal(err);
     const reason = err instanceof Error ? err.message : String(err);
     ports.logProbe(config, probe, `forager ${spec.id} came back empty — ${reason}`);
-    return { angleId: spec.id, status: "blocked", reason };
+    return blockedOutcome(config, probe, ports, spec.id, reason);
   }
 }
 
@@ -185,14 +233,23 @@ export async function runForagerPool(
     blockedAngleIds.push(outcome.angleId);
   }
 
-  probe.completedAngleIds = [
-    ...(probe.completedAngleIds ?? []),
-    ...completedAngleIds,
-  ];
-  probe.blockedAngleIds = [
-    ...(probe.blockedAngleIds ?? []),
-    ...blockedAngleIds,
-  ];
+  const completedSet = new Set(probe.completedAngleIds ?? []);
+  for (const angleId of completedAngleIds) {
+    completedSet.add(angleId);
+  }
+
+  const blockedSet = new Set(probe.blockedAngleIds ?? []);
+  for (const angleId of completedAngleIds) {
+    blockedSet.delete(angleId);
+  }
+  for (const angleId of blockedAngleIds) {
+    if (!completedSet.has(angleId)) {
+      blockedSet.add(angleId);
+    }
+  }
+
+  probe.completedAngleIds = [...completedSet];
+  probe.blockedAngleIds = [...blockedSet];
 
   return { completedAngleIds, blockedAngleIds };
 }

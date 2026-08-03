@@ -1,12 +1,18 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ProviderFatalError } from "../agents/errors.js";
+import { HEARTBEAT_INTERVAL_MS } from "../kitchen/lock.js";
+import { probeLayout } from "../kitchen/worktrees/layout.js";
+import { removeSandboxWorktree } from "../kitchen/worktrees/index.js";
 import type { ArtifactWriteResult } from "../probe/findings-format.js";
 import { writeAngleReport, writeFindings } from "../probe/findings-format.js";
 import {
@@ -128,8 +134,31 @@ function isBurnerReviewPrompt(prompt: string): boolean {
 type MockTracker = {
   foragerCalls: string[];
   chefCalls: string[];
+  synthesizePrompts: string[];
   sandboxTouched: boolean;
+  createdSandboxPaths: string[];
+  gitCalls: string[][];
+  lockAcquireOptions: ({ takeoverStale?: boolean } | undefined)[];
+  heartbeatCalls: number;
+  releaseCalls: number;
 };
+
+function createTracker(): MockTracker {
+  return {
+    foragerCalls: [],
+    chefCalls: [],
+    synthesizePrompts: [],
+    sandboxTouched: false,
+    createdSandboxPaths: [],
+    gitCalls: [],
+    lockAcquireOptions: [],
+    heartbeatCalls: 0,
+    releaseCalls: 0,
+  };
+}
+
+type ForagerBehavior = "done" | "blocked" | "fatal";
+type SynthesisBehavior = "DONE" | "BLOCKED" | "EMPTY" | "DONE_WITHOUT_FILE_THEN_DONE";
 
 function loadCurrentProbe(config: GrillConfig): ProbeSessionState {
   const probe = loadProbe(config);
@@ -143,26 +172,62 @@ function createMockPorts(
   config: GrillConfig,
   getProbe: () => ProbeSessionState,
   tracker: MockTracker,
-  foragerBehavior: "done" | "blocked" = "done",
-  synthesisVerdict: "DONE" | "BLOCKED" = "DONE",
+  foragerBehavior: ForagerBehavior = "done",
+  synthesisBehavior: SynthesisBehavior = "DONE",
 ): ProbeLoopPorts {
+  let synthesizeCallCount = 0;
+
+  const mockGit: BurnerSandboxPorts["git"] = {
+    run(...args: unknown[]) {
+      const argv = args[0];
+      tracker.gitCalls.push(Array.isArray(argv) ? argv.map(String) : []);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  };
+
   const foragerPool: ForagerPoolPorts = {
     async runForager(input): Promise<ForagerRunResult> {
       tracker.foragerCalls.push(input.spec.id);
       if (foragerBehavior === "blocked") {
         return { output: "FORAGE: BLOCKED", reportBody: "" };
       }
+      if (foragerBehavior === "fatal") {
+        throw new ProviderFatalError("mock 401 unauthorized");
+      }
       const body = `# ${input.spec.id} [${input.spec.source}]\nverdict: mocked\nconfidence: high\n`;
       return { output: "FORAGE: DONE", reportBody: body };
     },
-    async runBurner(): Promise<BurnerRunResult> {
+    async runBurner(input): Promise<BurnerRunResult> {
       if (foragerBehavior === "blocked") {
         throw new Error("blocked burner");
       }
       tracker.sandboxTouched = true;
-      return {
-        reportBody: "# burn-angle [burner]\nproposed: CONFIRMED\niterations: 1\n",
+      const probeDirectory = probeDir(input.config, input.probe.probeId);
+      const sandboxPath = probeLayout(probeDirectory, input.probe.probeId).childPath(input.spec.id);
+      mkdirSync(sandboxPath, { recursive: true });
+      tracker.createdSandboxPaths.push(sandboxPath);
+      input.probe.sandboxPaths = {
+        ...(input.probe.sandboxPaths ?? {}),
+        [input.spec.id]: sandboxPath,
       };
+      saveProbe(input.config, input.probe);
+      try {
+        return {
+          reportBody: "# burn-angle [burner]\nproposed: CONFIRMED\niterations: 1\n",
+        };
+      } finally {
+        removeSandboxWorktree(
+          input.probe.sourceCheckoutPath,
+          probeDirectory,
+          input.probe.probeId,
+          input.spec.id,
+          mockGit,
+        );
+        const remaining = { ...(input.probe.sandboxPaths ?? {}) };
+        delete remaining[input.spec.id];
+        input.probe.sandboxPaths = remaining;
+        saveProbe(input.config, input.probe);
+      }
     },
     writeAngleReport(
       cfg: GrillConfig,
@@ -176,11 +241,7 @@ function createMockPorts(
   };
 
   const burnerSandbox: BurnerSandboxPorts = {
-    git: {
-      run() {
-        return { exitCode: 0, stdout: "", stderr: "" };
-      },
-    },
+    git: mockGit,
     runForager: foragerPool.runForager,
     runArgvCommand() {
       return { exitCode: 0, stdout: "ok", stderr: "", combined: "ok" };
@@ -203,8 +264,16 @@ function createMockPorts(
       }
 
       if (isSynthesizePrompt(prompt)) {
-        if (synthesisVerdict === "BLOCKED") {
+        synthesizeCallCount += 1;
+        tracker.synthesizePrompts.push(prompt);
+        if (synthesisBehavior === "BLOCKED") {
           return "PROBE: BLOCKED";
+        }
+        if (synthesisBehavior === "EMPTY") {
+          return "";
+        }
+        if (synthesisBehavior === "DONE_WITHOUT_FILE_THEN_DONE" && synthesizeCallCount === 1) {
+          return "PROBE: DONE";
         }
         writeFindings(config, probe, MOCK_FINDINGS);
         return "PROBE: DONE";
@@ -214,17 +283,38 @@ function createMockPorts(
     },
     foragerPool,
     burnerSandbox,
-    acquireHarnessLock: () => ({
-      ownerToken: "mock-lock",
-      heartbeat() {},
-      release() {},
-    }),
+    acquireHarnessLock: (_cfg, options) => {
+      tracker.lockAcquireOptions.push(options);
+      return {
+        ownerToken: "mock-lock",
+        heartbeat() {
+          tracker.heartbeatCalls += 1;
+          return true;
+        },
+        release() {
+          tracker.releaseCalls += 1;
+        },
+      };
+    },
   };
 }
 
-function assertNoSandboxes(config: GrillConfig, probeId: string): void {
+function assertSandboxesTornDown(config: GrillConfig, probeId: string, tracker: MockTracker): void {
+  for (const sandboxPath of tracker.createdSandboxPaths) {
+    assert(!existsSync(sandboxPath), `sandbox ${sandboxPath} should be torn down after settle`);
+  }
+  if (tracker.createdSandboxPaths.length > 0) {
+    assert(
+      tracker.gitCalls.some((argv) => argv.includes("worktree")),
+      "sandbox teardown should shell out to git worktree",
+    );
+  }
   const sandboxesPath = join(probeDir(config, probeId), "sandboxes");
-  assert(!existsSync(sandboxesPath), "sandboxes directory should be absent after settle");
+  const leftoverChildren = existsSync(sandboxesPath) ? readdirSync(sandboxesPath) : [];
+  assert(
+    leftoverChildren.length === 0,
+    "sandboxes directory should have no leftover children after settle",
+  );
 }
 
 async function withTempHarness(
@@ -246,7 +336,7 @@ async function withTempHarness(
 async function runFullMockPassSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd, kitchenDir) => {
     const config = makeConfig(cwd, kitchenDir);
-    const tracker: MockTracker = { foragerCalls: [], chefCalls: [], sandboxTouched: false };
+    const tracker = createTracker();
     const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker);
     const options = makeOptions(cwd, kitchenDir, ports);
 
@@ -256,7 +346,13 @@ async function runFullMockPassSelfcheck(): Promise<void> {
     const probe = loadCurrentProbe(config);
     assert(probe?.phase === "done", "probe should reach done");
     assert(existsSync(probePathFor(config, probe!.probeId, "FINDINGS.md")), "FINDINGS.md should exist");
-    assertNoSandboxes(config, probe!.probeId);
+    assert(tracker.sandboxTouched, "burner should have exercised a sandbox");
+    assert(tracker.createdSandboxPaths.length === 1, "burner sandbox should have been created");
+    assertSandboxesTornDown(config, probe!.probeId, tracker);
+    assert(
+      Object.keys(probe!.sandboxPaths ?? {}).length === 0,
+      "probe session should not keep sandbox paths after settle",
+    );
     assert(tracker.foragerCalls.length >= 2, "foragers should have run");
   });
 }
@@ -274,7 +370,7 @@ async function runResumeForageSelfcheck(): Promise<void> {
     writeAngleReport(config, probe, "code-angle", "# code-angle [codebase]\nverdict: kept\n");
     saveProbe(config, probe);
 
-    const tracker: MockTracker = { foragerCalls: [], chefCalls: [], sandboxTouched: false };
+    const tracker = createTracker();
     const ports = createMockPorts(config, () => probe, tracker);
     const exitCode = await runProbeLoop(
       makeOptions(cwd, kitchenDir, ports, {
@@ -305,7 +401,7 @@ async function runResumeSynthesizeSelfcheck(): Promise<void> {
     writeAngleReport(config, probe, "web-angle", "# web-angle\nverdict: ok\n");
     saveProbe(config, probe);
 
-    const tracker: MockTracker = { foragerCalls: [], chefCalls: [], sandboxTouched: false };
+    const tracker = createTracker();
     const ports = createMockPorts(config, () => probe, tracker);
     const exitCode = await runProbeLoop(
       makeOptions(cwd, kitchenDir, ports, {
@@ -323,7 +419,7 @@ async function runResumeSynthesizeSelfcheck(): Promise<void> {
 async function runAllForagersBlockedSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd, kitchenDir) => {
     const config = makeConfig(cwd, kitchenDir);
-    const tracker: MockTracker = { foragerCalls: [], chefCalls: [], sandboxTouched: false };
+    const tracker = createTracker();
     const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker, "blocked");
     const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
 
@@ -339,27 +435,197 @@ async function runAllForagersBlockedSelfcheck(): Promise<void> {
       session.failureReason === "every forager blocked",
       "failure reason should be stored in session state",
     );
-    assertNoSandboxes(config, probe!.probeId);
+    assertSandboxesTornDown(config, probe!.probeId, tracker);
   });
 }
 
 async function runSynthesisBlockedSelfcheck(): Promise<void> {
   await withTempHarness(async (cwd, kitchenDir) => {
     const config = makeConfig(cwd, kitchenDir);
-    const tracker: MockTracker = { foragerCalls: [], chefCalls: [], sandboxTouched: false };
+    const tracker = createTracker();
     const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker, "done", "BLOCKED");
     const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
 
     assert(exitCode === 1, "PROBE: BLOCKED should exit 1");
     const probe = loadCurrentProbe(config);
     assert(probe?.phase === "failed", "probe should be failed after synthesis blocked");
-    assertNoSandboxes(config, probe!.probeId);
+    assertSandboxesTornDown(config, probe!.probeId, tracker);
   });
+}
+
+async function runSynthesisReaskSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd, kitchenDir) => {
+    const config = makeConfig(cwd, kitchenDir);
+    const tracker = createTracker();
+    const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker, "done", "EMPTY");
+    const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
+
+    assert(exitCode === 1, "synthesis without verdict should exit 1");
+    const probe = loadCurrentProbe(config);
+    assert(probe?.phase === "failed", "probe should fail after one synthesis re-ask, not reach done");
+    assert(
+      probe?.failureReason?.includes("missing the PROBE: DONE verdict line"),
+      "failure reason should cite the missing verdict line",
+    );
+    assert(tracker.synthesizePrompts.length === 2, "synthesis should be re-asked exactly once");
+    assert(
+      tracker.synthesizePrompts[1]!.includes("previous synthesis attempt was rejected"),
+      "synthesis re-ask prompt should include failure feedback",
+    );
+    assertSandboxesTornDown(config, probe!.probeId, tracker);
+  });
+
+  await withTempHarness(async (cwd, kitchenDir) => {
+    const config = makeConfig(cwd, kitchenDir);
+    const tracker = createTracker();
+    const ports = createMockPorts(
+      config,
+      () => loadCurrentProbe(config),
+      tracker,
+      "done",
+      "DONE_WITHOUT_FILE_THEN_DONE",
+    );
+    const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
+
+    assert(exitCode === 0, "synthesis should succeed after writing findings on re-ask");
+    const probe = loadCurrentProbe(config);
+    assert(probe?.phase === "done", "probe should reach done after re-ask writes findings");
+    assert(tracker.synthesizePrompts.length === 2, "missing findings should trigger one re-ask");
+    assert(
+      tracker.synthesizePrompts[1]!.includes("FINDINGS.md missing or empty"),
+      "re-ask feedback should cite the missing findings file",
+    );
+  });
+}
+
+async function runForagerFatalSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd, kitchenDir) => {
+    const config = makeConfig(cwd, kitchenDir);
+    const tracker = createTracker();
+    const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker, "fatal");
+    const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
+
+    assert(exitCode === 1, "provider fatal forager should exit 1");
+    const probe = loadCurrentProbe(config);
+    assert(probe?.phase === "failed", "probe should fail on provider fatal");
+    assert(
+      probe?.failureReason?.includes("provider fatal"),
+      "failure reason should cite provider fatal",
+    );
+    assert(
+      (probe?.blockedAngleIds ?? []).length === 0,
+      "provider fatal must not mark angles as blocked",
+    );
+  });
+}
+
+async function runLockHeartbeatSelfcheck(): Promise<void> {
+  const armedIntervals: { callback: () => void; ms: number; unref: () => void }[] = [];
+  const clearedHandles: unknown[] = [];
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+
+  globalThis.setInterval = ((callback: (...args: never[]) => void, ms: number) => {
+    const handle = { callback: callback as () => void, ms, unref: () => {} };
+    armedIntervals.push(handle);
+    return handle as unknown as NodeJS.Timeout;
+  }) as unknown as typeof globalThis.setInterval;
+  globalThis.clearInterval = ((handle: unknown) => {
+    clearedHandles.push(handle);
+  }) as unknown as typeof globalThis.clearInterval;
+
+  try {
+    await withTempHarness(async (cwd, kitchenDir) => {
+      const config = makeConfig(cwd, kitchenDir);
+      const tracker = createTracker();
+      const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker);
+      const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
+
+      assert(exitCode === 0, "lock heartbeat run should exit 0");
+      assert(tracker.lockAcquireOptions.length === 1, "probe loop should acquire the lock once");
+      assert(
+        tracker.lockAcquireOptions[0]?.takeoverStale === false,
+        "takeoverStale should default to false",
+      );
+      assert(tracker.releaseCalls === 1, "lock should be released exactly once");
+    });
+
+    await withTempHarness(async (cwd, kitchenDir) => {
+      const config = makeConfig(cwd, kitchenDir);
+      const tracker = createTracker();
+      const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker);
+      const exitCode = await runProbeLoop(
+        makeOptions(cwd, kitchenDir, ports, { takeoverStale: true }),
+      );
+
+      assert(exitCode === 0, "takeover-stale run should exit 0");
+      assert(
+        tracker.lockAcquireOptions[0]?.takeoverStale === true,
+        "takeoverStale option should be plumbed to lock acquisition",
+      );
+    });
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+
+  assert(armedIntervals.length === 2, "each probe loop run should arm one heartbeat interval");
+  for (const [index, handle] of armedIntervals.entries()) {
+    assert(
+      handle.ms === HEARTBEAT_INTERVAL_MS,
+      `heartbeat interval ${index} should use HEARTBEAT_INTERVAL_MS`,
+    );
+    assert(
+      clearedHandles.includes(handle),
+      `heartbeat interval ${index} should be cleared via the finally`,
+    );
+  }
+}
+
+async function runHeartbeatCapabilitySelfcheck(): Promise<void> {
+  const armed: (() => void)[] = [];
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+
+  globalThis.setInterval = ((callback: (...args: never[]) => void) => {
+    armed.push(callback as () => void);
+    return { unref: () => {} } as unknown as NodeJS.Timeout;
+  }) as unknown as typeof globalThis.setInterval;
+  globalThis.clearInterval = (() => {}) as unknown as typeof globalThis.clearInterval;
+
+  let tracker: MockTracker | null = null;
+  try {
+    await withTempHarness(async (cwd, kitchenDir) => {
+      const config = makeConfig(cwd, kitchenDir);
+      tracker = createTracker();
+      const ports = createMockPorts(config, () => loadCurrentProbe(config), tracker);
+      const exitCode = await runProbeLoop(makeOptions(cwd, kitchenDir, ports));
+      assert(exitCode === 0, "heartbeat capability run should exit 0");
+    });
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+
+  assert(armed.length === 1, "probe loop should arm one heartbeat interval callback");
+  const heartbeatsBefore = tracker!.heartbeatCalls;
+  armed[0]!();
+  assert(
+    tracker!.heartbeatCalls === heartbeatsBefore + 1,
+    "armed interval callback should drive the acquired lock heartbeat",
+  );
 }
 
 async function runImportBoundarySelfcheck(): Promise<void> {
   const source = readFileSync(resolve(process.cwd(), "src/probe/probe-loop.ts"), "utf8");
-  assert(!source.includes("../loop/"), "probe-loop must not import from src/loop/");
+  const loopImport = /\bfrom\s+["']([^"']*\/loop\/[^"']+)["']/g;
+  const allowedLoopImport = "../loop/signal-shutdown.js";
+  for (const match of source.matchAll(loopImport)) {
+    assert(
+      match[1] === allowedLoopImport,
+      `probe-loop must not import from src/loop/ (except ${allowedLoopImport}), found ${match[1]}`,
+    );
+  }
 }
 
 async function runProbeLoopMockedSelfcheck(): Promise<void> {
@@ -369,6 +635,10 @@ async function runProbeLoopMockedSelfcheck(): Promise<void> {
   await runResumeSynthesizeSelfcheck();
   await runAllForagersBlockedSelfcheck();
   await runSynthesisBlockedSelfcheck();
+  await runSynthesisReaskSelfcheck();
+  await runForagerFatalSelfcheck();
+  await runLockHeartbeatSelfcheck();
+  await runHeartbeatCapabilitySelfcheck();
 }
 
 await runProbeLoopMockedSelfcheck();

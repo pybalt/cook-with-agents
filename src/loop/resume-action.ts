@@ -1,6 +1,12 @@
 import type { Phase, RecoveryIntent, RecoveryState, SessionState, Verdict } from "../types/types.js";
 
-export type LoopEntry = "new-slice" | "test-cycle" | "fix-on-child" | "fix-on-parent" | "continue-rank";
+export type LoopEntry =
+  | "new-slice"
+  | "test-cycle"
+  | "fix-on-child"
+  | "fix-on-parent"
+  | "continue-rank"
+  | "parent-audit-retry";
 
 export type ResumeAction =
   | { type: "exit"; exitCode: 0; message: string }
@@ -33,8 +39,10 @@ export function loopEntryFromRecoveryIntent(intent: RecoveryIntent): LoopEntry {
   switch (intent) {
     case "continue-rank":
     case "retry-child-audit":
-    case "retry-parent-audit":
       return "continue-rank";
+    case "retry-parent-audit":
+    case "fix-parent-audit":
+      return "parent-audit-retry";
     case "fix-on-parent":
       return "fix-on-parent";
     case "retry-plating":
@@ -109,6 +117,14 @@ export function resolveResumeAction(input: ResumeInput): ResumeAction {
 
   if (phase === "test" || phase === "review") {
     return { type: "run", entry: "test-cycle" };
+  }
+
+  if (
+    phase === "merge-audit" &&
+    (input.recovery?.intent === "fix-parent-audit" ||
+      input.recovery?.intent === "retry-parent-audit")
+  ) {
+    return { type: "run", entry: "parent-audit-retry" };
   }
 
   if (

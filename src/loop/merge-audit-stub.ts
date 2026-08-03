@@ -7,7 +7,10 @@ export type MergeAuditResult =
 
 export interface MergeAuditPorts {
   runChildMergeAudit(stepId: string): Promise<MergeAuditResult>;
-  runParentMergeAudit(stepId: string): Promise<MergeAuditResult>;
+  runParentMergeAudit(
+    stepId: string,
+    childWorktreePaths?: Record<string, string>,
+  ): Promise<MergeAuditResult>;
 }
 
 export function parseMergeVerdict(text: string): MergeVerdict | null {

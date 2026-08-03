@@ -23,8 +23,11 @@ export type ParentReviewFixOutcome =
   | { type: "provider-fatal" };
 
 function extractBlockedLine(output: string): string {
-  const match = output.match(/^\s*(BLOCKED:.*)$/m);
-  return match?.[1]?.trim() ?? "BLOCKED: (no reason given)";
+  const trimmed = output.trimStart();
+  if (!trimmed.startsWith("BLOCKED:")) {
+    return "BLOCKED: (no reason given)";
+  }
+  return trimmed.split(/\r?\n/, 1)[0]!.trim();
 }
 
 export async function runParentReviewFix(
@@ -58,7 +61,7 @@ export async function runParentReviewFix(
     if (sendResult.status !== "ok") {
       return { type: "cook-failed", detail: sendResult.output };
     }
-    if (/^\s*BLOCKED:/m.test(sendResult.value)) {
+    if (sendResult.value.trimStart().startsWith("BLOCKED:")) {
       return { type: "blocked", output: sendResult.value };
     }
   } catch (err) {
@@ -117,6 +120,12 @@ export function handleParentReviewFixOutcome(
         session,
         "Parent review fix cancelled by shutdown",
       );
+      setSessionRecovery(session, {
+        intent: "fix-on-parent",
+        cause: "operational",
+        attempts: 0,
+        madeProgress: false,
+      });
       session.phase = "recovery";
       saveSession(config, session);
       log(config, session, "shutdown interrupted parent review fix — dish in recovery");
@@ -132,6 +141,12 @@ export function handleParentReviewFixOutcome(
       escalateTransportExhaustion(config, session, "parent review fix");
       return "stop";
     case "cook-failed":
+      setSessionRecovery(session, {
+        intent: "fix-on-parent",
+        cause: "infrastructure",
+        attempts: 0,
+        madeProgress: false,
+      });
       session.phase = "recovery";
       saveSession(config, session);
       log(config, session, "parent review fix failed — dish in recovery");

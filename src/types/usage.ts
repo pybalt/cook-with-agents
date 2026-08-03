@@ -9,9 +9,10 @@ export interface SessionUsage {
   chef?: UsageSnapshot;
   cook?: UsageSnapshot;
   taster?: UsageSnapshot;
+  forager?: UsageSnapshot;
 }
 
-export type AgentRole = "chef" | "cook" | "taster";
+export type AgentRole = "chef" | "cook" | "taster" | "forager";
 
 export function extractUsage(result: unknown): UsageSnapshot | undefined {
   if (!result || typeof result !== "object") return undefined;

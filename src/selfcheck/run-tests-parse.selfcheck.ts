@@ -1,3 +1,4 @@
+import { parseTestCommandArgv } from "../config/config.js";
 import { parseRunTestsChildOutput } from "../plating/run-tests-parse.js";
 
 function assert(condition: boolean, message: string): void {
@@ -53,6 +54,17 @@ function runRunTestsParseSelfcheck(): void {
   assert(
     empty.combined.includes("only stderr"),
     "empty stdout combined should include stderr",
+  );
+
+  assert(
+    JSON.stringify(parseTestCommandArgv(String.raw`C:\scripts\run.cmd`)) ===
+      JSON.stringify([String.raw`C:\scripts\run.cmd`]),
+    "unquoted Windows path backslashes should tokenize verbatim",
+  );
+  assert(
+    JSON.stringify(parseTestCommandArgv(String.raw`"C:\my dir\run.cmd" /fast`)) ===
+      JSON.stringify([String.raw`C:\my dir\run.cmd`, "/fast"]),
+    "quoted Windows path should keep spaces in one token",
   );
 }
 

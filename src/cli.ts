@@ -48,12 +48,13 @@ async function main(): Promise<void> {
         resumeSessionId: dishId ?? undefined,
       });
     });
-    process.exit(exitCode);
+    process.exitCode = exitCode;
+    return;
   }
 
   if (config.command === "integrate") {
-    const exitCode = runIntegrateCommand(config);
-    process.exit(exitCode);
+    process.exitCode = runIntegrateCommand(config);
+    return;
   }
 
   if (config.command === "investigate") {

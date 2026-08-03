@@ -86,6 +86,7 @@ function runImportBoundarySelfcheck(): void {
 
 function runPromptExcludesDiffContentSelfcheck(): void {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-review-prompt-"));
+  try {
   const kitchenDir = ".kitchen-burner-review-prompt";
   const config = makeConfig(root, kitchenDir);
   const probe = makeProbeWithBurner(config);
@@ -116,12 +117,14 @@ function runPromptExcludesDiffContentSelfcheck(): void {
     prompt.includes(`${kitchenDir}/probes/${probe.probeId}/patches/rank-id-fix.diff`),
     "review prompt must include patch path",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runChefOverridesProposalSelfcheck(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-review-override-"));
+  try {
   const config = makeConfig(root, ".kitchen-burner-review-override");
   const probe = makeProbeWithBurner(config);
   const outcome = makeBurnerOutcome({ proposedVerdict: "CONFIRMED", discarded: false });
@@ -136,12 +139,14 @@ async function runChefOverridesProposalSelfcheck(): Promise<void> {
 
   assert(outcome.reviewedVerdict === "REJECTED", "chef verdict must override proposal");
   assert(outcome.discarded === true, "REJECTED reviewed verdict must set discarded");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runMissingVerdictRetrySelfcheck(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-review-retry-"));
+  try {
   const config = makeConfig(root, ".kitchen-burner-review-retry");
   const probe = makeProbeWithBurner(config);
   const outcome = makeBurnerOutcome();
@@ -169,12 +174,14 @@ async function runMissingVerdictRetrySelfcheck(): Promise<void> {
     logs.some((line) => line.includes("chef says INCONCLUSIVE")),
     "final INCONCLUSIVE must be logged",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runSkipWhenNoBurnersSelfcheck(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-review-skip-"));
+  try {
   const config = makeConfig(root, ".kitchen-burner-review-skip");
   const probe = makeProbeWithBurner(config);
   probe.burnerOutcomes = [];
@@ -189,12 +196,14 @@ async function runSkipWhenNoBurnersSelfcheck(): Promise<void> {
   });
 
   assert(chefCalls === 0, "reviewing must be skipped when no burners ran");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runResumeSkipsReviewedSelfcheck(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-review-resume-"));
+  try {
   const config = makeConfig(root, ".kitchen-burner-review-resume");
   const probe = makeProbeWithBurner(config);
   const reviewed = makeBurnerOutcome({
@@ -227,8 +236,9 @@ async function runResumeSkipsReviewedSelfcheck(): Promise<void> {
   assert(chefCalls === 1, "resume must review only burners without a final verdict");
   assert(reviewed.reviewedVerdict === "CONFIRMED", "already reviewed outcome must be unchanged");
   assert(pending.reviewedVerdict === "REJECTED", "pending outcome must be reviewed");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runBurnerReviewSelfcheck(): Promise<void> {

@@ -4,6 +4,13 @@ import type { GrillConfig } from "../types/types.js";
 
 export type ForageVerdict = "DONE" | "BLOCKED";
 
+export class ProbeTransportExhaustedError extends Error {
+  constructor(phaseLabel: string) {
+    super(`transport retries exhausted during ${phaseLabel}`);
+    this.name = "ProbeTransportExhaustedError";
+  }
+}
+
 export interface ForagerRunInput {
   spec: ForagerSpec;
   prompt: string;

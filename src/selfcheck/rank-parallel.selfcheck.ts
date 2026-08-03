@@ -1734,10 +1734,16 @@ async function runAllAcceptedAfterCookStreamFailureSelfcheck(): Promise<void> {
 
     openDishParentWorktree(sourceCheckout, fastConfig, session, deps);
 
+    let rightCommitted = false;
     const createCook = (cwd: string, stepId: string): CookPort => ({
       async send() {
         writeFileSync(join(cwd, `${stepId}.txt`), `${stepId}\n`);
         if (stepId === "right") {
+          if (!rightCommitted) {
+            rightCommitted = true;
+            runGitOrThrow(git, cwd, ["add", "-A"]);
+            runGitOrThrow(git, cwd, ["commit", "-m", "right: real work before stream failure"]);
+          }
           throw new RecoverableSessionError("transport stall on right");
         }
         return "implemented";
@@ -1771,6 +1777,126 @@ async function runAllAcceptedAfterCookStreamFailureSelfcheck(): Promise<void> {
   });
 }
 
+async function runUnsalvageableSiblingRejoinSelfcheck(): Promise<void> {
+  await withTempGitRepo(4, async ({ sourceCheckout, config, session, git }) => {
+    const fastConfig = { ...config, maxTransportRetries: 1 };
+    const deps: RankParallelDeps = {
+      worktrees: {
+        ensureParentWorktree: (ctx) => ensureParentWorktree(ctx, git),
+        ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
+        mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
+        removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
+      },
+      mergeAudit: fixOnStepMergeAudit("left"),
+    };
+
+    openDishParentWorktree(sourceCheckout, fastConfig, session, deps);
+
+    const createCook = (cwd: string, stepId: string): CookPort => ({
+      async send() {
+        writeFileSync(join(cwd, `${stepId}.txt`), `${stepId}\n`);
+        if (stepId === "right") {
+          throw new RecoverableSessionError("transport stall on right");
+        }
+        return "implemented";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const outcome = await runParallelImplementRank(
+      sourceCheckout,
+      fastConfig,
+      session,
+      createCook,
+      (stepId) => buildImplementPromptForStep(fastConfig, session, stepId, {
+        specPath: pathFor(fastConfig, session.sessionId, "SPEC.md"),
+        planPath: pathFor(fastConfig, session.sessionId, "PLAN.md"),
+        reviewPath: pathFor(fastConfig, session.sessionId, "REVIEW.md"),
+      }),
+      deps,
+    );
+
+    assert(
+      outcome.type === "audit-fix",
+      `unsalvageable sibling should surface the sibling audit-fix, got ${outcome.type}`,
+    );
+    if (outcome.type !== "audit-fix") {
+      throw new Error(`expected audit-fix, got ${outcome.type}`);
+    }
+    assert(outcome.stepId === "left", "audit-fix should target the left step");
+    assert(outcome.scope === "child", "audit-fix should scope the child");
+    assert(
+      session.mergedRankStepIds?.includes("left") !== true,
+      "left must not be merged before its audit FIX resolves",
+    );
+    assert(
+      session.childWorktreePaths?.right !== undefined,
+      "unsalvageable right child should be retained for the next wave",
+    );
+    assert(
+      session.reconciledRankStepIds?.includes("right") !== true,
+      "dirty-only right candidate must not reconcile as harness-only history",
+    );
+
+    const handle = handleWidth1CookOutcome(fastConfig, session, outcome, "implement");
+    assert(handle === "fix-on-child", "child audit FIX should route fix-on-child");
+
+    const fixDeps: RankParallelDeps = {
+      ...deps,
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: stubParentMergeAudit,
+      },
+    };
+    let fixCookCalls = 0;
+    const createFixCook = (): CookPort => ({
+      async send() {
+        fixCookCalls += 1;
+        return "fixed";
+      },
+      async cancelActiveRun() {},
+      async close() {},
+    });
+
+    const fixOutcome = await runParallelFixRank(
+      sourceCheckout,
+      fastConfig,
+      session,
+      createFixCook,
+      "fix left",
+      fixDeps,
+    );
+    assert(fixOutcome.type === "implemented", `fix loop should pass, got ${fixOutcome.type}`);
+    assert(fixCookCalls === 1, "fix loop should cook only the audit-flagged step");
+    assert(
+      session.currentRankStepIds?.length === 1 && session.currentRankStepIds[0] === "left",
+      "implemented fix wave should narrow currentRankStepIds to merged-only step ids",
+    );
+    assert(
+      session.mergedRankStepIds?.includes("left") === true,
+      "left should be merged after the fix loop",
+    );
+    assert(
+      session.mergedRankStepIds?.includes("right") !== true,
+      "right must not be marked merged",
+    );
+
+    completePlanWaveSteps(fastConfig, session, session.currentRankStepIds ?? []);
+    const planAfterFix = readPlanMarkdown(fastConfig, session);
+    assert(planAfterFix.includes("- [x] Step 1:"), "PLAN.md should mark only left after the fix loop");
+    assert(planAfterFix.includes("- [ ] Step 2:"), "PLAN.md should leave right unchecked after the fix loop");
+
+    const nextWave = selectParallelReadyWave(planAfterFix, fastConfig.maxParallelSteps);
+    assert(
+      nextWave.length === 1 && nextWave[0]!.id === "right",
+      "right should be re-selected by the next rank wave",
+    );
+  });
+}
+
 async function runRankParallelSelfcheck(): Promise<void> {
   runLoopKitchenSdkImportBoundary();
   runWaveCapSelfcheck();
@@ -1796,6 +1922,7 @@ async function runRankParallelSelfcheck(): Promise<void> {
   await runParentFixRecoveryReimplementSelfcheck();
   await runSameIterationSiblingMergeSelfcheck();
   await runAllAcceptedAfterCookStreamFailureSelfcheck();
+  await runUnsalvageableSiblingRejoinSelfcheck();
   await runShutdownCancelParallelCooksSelfcheck();
 }
 

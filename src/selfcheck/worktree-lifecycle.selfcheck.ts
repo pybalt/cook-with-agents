@@ -5,6 +5,7 @@ import {
   WorktreeBranchHeldError,
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
+  WorktreeRebaseConflictError,
   childBranchName,
   childWorktreePath,
   worktreePathHoldingBranch,
@@ -13,6 +14,7 @@ import {
   dishTreesRoot,
   ensureChildWorktree,
   ensureParentWorktree,
+  ensureRecordedParentWorktree,
   mergeChildIntoParent,
   parentWorktreePath,
   rebaseChildOntoParentIfStale,
@@ -112,6 +114,17 @@ function createAbortFailureRunner(base: GitRunner): GitRunner {
     run(args, options): GitRunResult {
       if (args[0] === "merge" && args[1] === "--abort") {
         return { exitCode: 1, stdout: "", stderr: "simulated abort failure" };
+      }
+      return base.run(args, options);
+    },
+  };
+}
+
+function createRebaseAbortFailureRunner(base: GitRunner): GitRunner {
+  return {
+    run(args, options): GitRunResult {
+      if (args[0] === "rebase" && args[1] === "--abort") {
+        return { exitCode: 1, stdout: "", stderr: "simulated rebase abort failure" };
       }
       return base.run(args, options);
     },
@@ -259,6 +272,81 @@ function runMergeRecoveryFailureSelfcheck(git: GitRunner): void {
   }
 }
 
+function runRebaseAbortFailureSelfcheck(git: GitRunner): void {
+  const root = mkdtempSync(join(tmpdir(), "cook-worktree-rebase-abort-"));
+  try {
+    const sourceCheckout = join(root, "source");
+    const dishSessionDir = join(root, "kitchen", "dishes", "20260101T000000Z-cccc");
+    mkdirSync(sourceCheckout, { recursive: true });
+    mkdirSync(dishSessionDir, { recursive: true });
+    const ctx = makeContext(sourceCheckout, dishSessionDir);
+    ctx.sessionId = "20260101T000000Z-cccc";
+
+    initGitRepo(sourceCheckout, git);
+    const parent = ensureParentWorktree(ctx, git);
+    const child = ensureChildWorktree(ctx, "rebase-conflict", git);
+
+    writeFileSync(join(child.path, "conflict.txt"), "child-line\n");
+    commitAll(git, child.path, "child conflict");
+    writeFileSync(join(parent.path, "conflict.txt"), "parent-line\n");
+    commitAll(git, parent.path, "parent conflict");
+
+    assertThrows(
+      () => rebaseChildOntoParentIfStale(ctx, "rebase-conflict", git),
+      WorktreeRebaseConflictError,
+    );
+
+    const healedChild = ensureChildWorktree(ctx, "rebase-abort", git);
+    writeFileSync(join(healedChild.path, "abort.txt"), "child\n");
+    commitAll(git, healedChild.path, "child change");
+    writeFileSync(join(parent.path, "abort.txt"), "parent\n");
+    commitAll(git, parent.path, "parent change");
+
+    const failingGit = createRebaseAbortFailureRunner(git);
+    assertThrows(
+      () => rebaseChildOntoParentIfStale(ctx, "rebase-abort", failingGit),
+      WorktreeMergeRecoveryError,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function runRecordedParentSelfcheck(git: GitRunner): void {
+  const root = mkdtempSync(join(tmpdir(), "cook-worktree-recorded-"));
+  try {
+    const sourceCheckout = join(root, "source");
+    const dishSessionDir = join(root, "kitchen", "dishes", "20260101T000000Z-dddd");
+    mkdirSync(sourceCheckout, { recursive: true });
+    mkdirSync(dishSessionDir, { recursive: true });
+    const ctx = makeContext(sourceCheckout, dishSessionDir);
+    ctx.sessionId = "20260101T000000Z-dddd";
+
+    initGitRepo(sourceCheckout, git);
+    const parent = ensureParentWorktree(ctx, git);
+
+    const recorded = ensureRecordedParentWorktree(ctx, parent.path, git);
+    assert(
+      recorded.path === resolve(parent.path) && recorded.branch === parent.branch,
+      "usable recorded parent path should be honored",
+    );
+
+    const missing = ensureRecordedParentWorktree(ctx, join(root, "missing-parent"), git);
+    assert(
+      missing.path === parent.path && missing.branch === parent.branch,
+      "unusable recorded path should fall back to the canonical parent worktree",
+    );
+
+    const unset = ensureRecordedParentWorktree(ctx, null, git);
+    assert(
+      unset.path === parent.path && unset.branch === parent.branch,
+      "absent recorded path should fall back to the canonical parent worktree",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function runCandidateDeliverySelfcheck(git: GitRunner, ctx: WorktreeContext, parent: { path: string; branch: string }): void {
   const emptyChild = ensureChildWorktree(ctx, "candidate-empty", git);
   const emptyResult = classifyChildCandidateAgainstParent(
@@ -290,12 +378,16 @@ function runCandidateDeliverySelfcheck(git: GitRunner, ctx: WorktreeContext, par
     "candidate-dirty",
     false,
   );
-  assert(dirtyResult.kind === "reconciled", "dirty candidate should reconcile after recovery commit");
+  assert(
+    dirtyResult.kind === "reject",
+    "dirty-only candidate should reject as harness-only recovery history",
+  );
   assert(
     runGitOrThrow(git, dirtyChild.path, ["log", "-1", "--format=%s"]).stdout.trim() ===
       candidateRecoveryCommitMessage("candidate-dirty"),
-    "dirty reconcile should use recovery commit message",
+    "dirty candidate work should be committed with the recovery message",
   );
+  assert(gitStatusClean(git, dirtyChild.path), "recovery commit should leave the child clean");
 
   const committedChild = ensureChildWorktree(ctx, "candidate-committed", git);
   writeFileSync(join(committedChild.path, "committed.txt"), "committed work\n");
@@ -312,6 +404,7 @@ function runCandidateDeliverySelfcheck(git: GitRunner, ctx: WorktreeContext, par
 
   const idempotentChild = ensureChildWorktree(ctx, "candidate-idempotent", git);
   writeFileSync(join(idempotentChild.path, "idem.txt"), "once\n");
+  commitAll(git, idempotentChild.path, "real idempotent work");
   const first = deliverChildCandidate(
     git,
     parent.path,
@@ -321,6 +414,7 @@ function runCandidateDeliverySelfcheck(git: GitRunner, ctx: WorktreeContext, par
     false,
   );
   assert(first.kind === "reconciled", "first reconcile should succeed");
+  writeFileSync(join(idempotentChild.path, "idem-again.txt"), "twice\n");
   const headBefore = runGitOrThrow(git, idempotentChild.path, ["rev-parse", "HEAD"]).stdout.trim();
   const second = deliverChildCandidate(
     git,
@@ -331,8 +425,53 @@ function runCandidateDeliverySelfcheck(git: GitRunner, ctx: WorktreeContext, par
     true,
   );
   const headAfter = runGitOrThrow(git, idempotentChild.path, ["rev-parse", "HEAD"]).stdout.trim();
-  assert(second.kind === "reconciled", "repeated reconcile should stay reconciled");
-  assert(headBefore === headAfter, "repeated reconcile should not add extra recovery commits");
+  assert(second.kind === "reconciled", "re-delivery with dirty work should reconcile");
+  assert(headBefore !== headAfter, "dirty work should be committed even when already reconciled");
+  assert(
+    runGitOrThrow(git, idempotentChild.path, ["log", "-1", "--format=%s"]).stdout.trim() ===
+      candidateRecoveryCommitMessage("candidate-idempotent"),
+    "re-delivered dirty work should use the recovery commit message",
+  );
+  const headClean = runGitOrThrow(git, idempotentChild.path, ["rev-parse", "HEAD"]).stdout.trim();
+  const third = deliverChildCandidate(
+    git,
+    parent.path,
+    parent.branch,
+    idempotentChild.path,
+    "candidate-idempotent",
+    true,
+  );
+  assert(third.kind === "reconciled", "clean re-delivery should stay reconciled");
+  assert(
+    runGitOrThrow(git, idempotentChild.path, ["rev-parse", "HEAD"]).stdout.trim() === headClean,
+    "clean re-delivery should not add extra recovery commits",
+  );
+
+  const threeDotChild = ensureChildWorktree(ctx, "candidate-threedot", git);
+  writeFileSync(join(threeDotChild.path, "child-only.txt"), "child\n");
+  commitAll(git, threeDotChild.path, "child side change");
+  writeFileSync(join(parent.path, "parent-only.txt"), "parent\n");
+  commitAll(git, parent.path, "parent advances");
+  const threeDotResult = classifyChildCandidateAgainstParent(
+    git,
+    parent.path,
+    parent.branch,
+    threeDotChild.path,
+  );
+  assert(
+    threeDotResult.kind === "reconciled",
+    "child with a real change should reconcile after the parent advances",
+  );
+  if (threeDotResult.kind === "reconciled") {
+    assert(
+      threeDotResult.changedPaths.includes("child-only.txt"),
+      "changed paths should include the child change",
+    );
+    assert(
+      !threeDotResult.changedPaths.includes("parent-only.txt"),
+      "committed-portion diff should be three-dot against the merge-base",
+    );
+  }
 }
 
 function runWorktreeLifecycleSelfcheck(): void {
@@ -428,6 +567,8 @@ function runWorktreeLifecycleSelfcheck(): void {
     runCorruptReensureSelfcheck(git);
     runBranchHolderSelfcheck(git);
     runMergeRecoveryFailureSelfcheck(git);
+    runRebaseAbortFailureSelfcheck(git);
+    runRecordedParentSelfcheck(git);
     runCandidateDeliverySelfcheck(git, ctx, parentOnce);
     runForbiddenImportBoundary();
   } finally {

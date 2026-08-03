@@ -11,6 +11,7 @@ import {
 import { join, resolve } from "node:path";
 import type { GrillConfig } from "../types/types.js";
 import { ensureHarnessDir, harnessRoot } from "./state.js";
+import { writeFileAtomic } from "./service-summary.js";
 
 const LOCK_FILE_NAME = "kitchen.lock";
 
@@ -21,11 +22,11 @@ export const HEARTBEAT_INTERVAL_MS = 30000;
 export class LockHeldError extends Error {
   readonly holderPid: number | null;
 
-  constructor(holderPid: number | null) {
+  constructor(holderPid: number | null, hint?: string) {
     super(
-      holderPid != null
+      (holderPid != null
         ? `kitchen already has a service in progress (pid ${holderPid})`
-        : "kitchen already has a service in progress",
+        : "kitchen already has a service in progress") + (hint ? ` — ${hint}` : ""),
     );
     this.name = "LockHeldError";
     this.holderPid = holderPid;
@@ -41,7 +42,7 @@ export class LockCorruptError extends Error {
 
 export interface HarnessLock {
   readonly ownerToken: string;
-  heartbeat(): void;
+  heartbeat(): boolean;
   release(): void;
 }
 
@@ -245,7 +246,7 @@ function updateHeartbeatOnDisk(lockPath: string, ownerToken: string): boolean {
   if (!contents || contents.ownerToken !== ownerToken) return false;
   contents.heartbeatAt = new Date().toISOString();
   try {
-    writeFileSync(lockPath, `${JSON.stringify(contents)}\n`);
+    writeFileAtomic(lockPath, `${JSON.stringify(contents)}\n`);
     return true;
   } catch {
     return false;
@@ -267,6 +268,13 @@ function handleLiveHolder(
   const stale = isHeartbeatStale(heartbeatAt, STALE_HEARTBEAT_MS);
   if (!stale) {
     throw new LockHeldError(holderPid);
+  }
+
+  if (process.platform === "win32" && !takeoverStale) {
+    throw new LockHeldError(
+      holderPid,
+      "a stale live holder can only be signalled with --takeover-stale",
+    );
   }
 
   requestCooperativeShutdown(holderPid);
@@ -323,8 +331,8 @@ function createHarnessLock(lockPath: string, ownerToken: string): HarnessLock {
   return {
     ownerToken,
     heartbeat() {
-      if (disposed) return;
-      updateHeartbeatOnDisk(lockPath, ownerToken);
+      if (disposed) return false;
+      return updateHeartbeatOnDisk(lockPath, ownerToken);
     },
     release() {
       if (disposed) return;

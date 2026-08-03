@@ -6,6 +6,7 @@ const WEB_BRIEF_CHAR_LIMIT = 200;
 const INJECTED_WEB_ANGLE_ID = "web-context";
 
 const KEY_VALUE_LINE = /^([a-z][a-z0-9-]*):\s*(.*)$/;
+const SAFE_ANGLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 
 export type AngleAdjustmentKind =
   | "injected-web"
@@ -180,6 +181,15 @@ function assertUniqueIds(specs: ForagerSpec[]): void {
   }
 }
 
+function assertValidId(spec: ForagerSpec): void {
+  if (!SAFE_ANGLE_ID_PATTERN.test(spec.id)) {
+    throw new AnglesValidationError(
+      spec.id,
+      `invalid angle id ${JSON.stringify(spec.id)} — use letters, digits, and dashes, starting with a letter or digit`,
+    );
+  }
+}
+
 function clampBurnerIterations(
   specs: ForagerSpec[],
   limits: AngleLimits,
@@ -247,6 +257,7 @@ function dropExcessBurners(
 export function validateAngles(specs: ForagerSpec[], limits: AngleLimits): ValidateAnglesResult {
   assertUniqueIds(specs);
   for (const spec of specs) {
+    assertValidId(spec);
     assertKnownSource(spec);
     assertNonEmptyBrief(spec);
     assertBurnerFields(spec);
@@ -267,13 +278,26 @@ export function truncateBriefForWeb(brief: string): string {
   return singleLine.slice(0, WEB_BRIEF_CHAR_LIMIT);
 }
 
+function uniqueInjectedWebAngleId(specs: readonly ForagerSpec[]): string {
+  const taken = new Set(specs.map((spec) => spec.id));
+  if (!taken.has(INJECTED_WEB_ANGLE_ID)) {
+    return INJECTED_WEB_ANGLE_ID;
+  }
+  let suffix = 2;
+  while (taken.has(`${INJECTED_WEB_ANGLE_ID}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${INJECTED_WEB_ANGLE_ID}-${suffix}`;
+}
+
 export function ensureWebAngle(specs: ForagerSpec[], brief: string): EnsureWebAngleResult {
   if (specs.some((spec) => spec.source === "web")) {
     return { specs, adjustments: [] };
   }
 
+  const injectedId = uniqueInjectedWebAngleId(specs);
   const injected: ForagerSpec = {
-    id: INJECTED_WEB_ANGLE_ID,
+    id: injectedId,
     source: "web",
     brief: truncateBriefForWeb(brief),
   };
@@ -283,7 +307,7 @@ export function ensureWebAngle(specs: ForagerSpec[], brief: string): EnsureWebAn
     adjustments: [
       {
         kind: "injected-web",
-        angleId: INJECTED_WEB_ANGLE_ID,
+        angleId: injectedId,
         detail: "injected mandatory web angle — chef omitted one",
       },
     ],

@@ -1,13 +1,15 @@
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   assertSafeSessionId,
@@ -16,6 +18,12 @@ import {
   isSafeSessionId,
 } from "../kitchen/state.js";
 import { redactSecrets } from "../kitchen/secrets.js";
+import {
+  createProcessGitRunner,
+  listOrphanSandboxIds,
+  removeSandboxWorktree,
+  runGitBestEffort,
+} from "../kitchen/worktrees/index.js";
 import type { ProbePhase, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig } from "../types/types.js";
 
@@ -142,6 +150,14 @@ export function listProbes(config: GrillConfig): ProbeEntry[] {
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
 }
 
+function readProbeSessionFile(sessionPath: string): ProbeSessionState | null {
+  try {
+    return JSON.parse(readFileSync(sessionPath, "utf8")) as ProbeSessionState;
+  } catch {
+    return null;
+  }
+}
+
 export function listProbeSummaries(config: GrillConfig): ProbeSummary[] {
   const currentId = readCurrentProbeId(config);
   return listProbes(config).map((entry) => {
@@ -149,9 +165,9 @@ export function listProbeSummaries(config: GrillConfig): ProbeSummary[] {
     let phase: ProbePhase | undefined;
     let brief: string | undefined;
     if (existsSync(sessionPath)) {
-      const state = JSON.parse(readFileSync(sessionPath, "utf8")) as ProbeSessionState;
-      phase = state.phase;
-      brief = state.brief;
+      const state = readProbeSessionFile(sessionPath);
+      phase = state?.phase;
+      brief = state?.brief;
     }
     return {
       id: entry.id,
@@ -183,6 +199,7 @@ export function pruneProbes(config: GrillConfig, protectId?: string | null): str
     if (isProtected(entry.id)) continue;
     if (now - entry.mtimeMs <= ttlMs) continue;
     assertPathInsideRoot(root, entry.path);
+    cleanupProbeGitArtifacts(config, entry.id, entry.path);
     rmSync(entry.path, { recursive: true, force: true });
     deleted.push(entry.id);
   }
@@ -192,6 +209,7 @@ export function pruneProbes(config: GrillConfig, protectId?: string | null): str
     const victim = remaining.find((p) => !isProtected(p.id));
     if (!victim) break;
     assertPathInsideRoot(root, victim.path);
+    cleanupProbeGitArtifacts(config, victim.id, victim.path);
     rmSync(victim.path, { recursive: true, force: true });
     deleted.push(victim.id);
     remaining = listProbes(config);
@@ -205,11 +223,48 @@ export function pruneProbes(config: GrillConfig, protectId?: string | null): str
   return deleted;
 }
 
+function probeSourceCheckoutForCleanup(config: GrillConfig, probeDirPath: string): string {
+  const state = readProbeSessionFile(join(probeDirPath, "session.json"));
+  if (state && typeof state.sourceCheckoutPath === "string" && state.sourceCheckoutPath) {
+    return state.sourceCheckoutPath;
+  }
+  return config.cwd;
+}
+
+function cleanupProbeGitArtifacts(config: GrillConfig, probeId: string, probeDirPath: string): void {
+  const sourceCheckout = probeSourceCheckoutForCleanup(config, probeDirPath);
+  const git = createProcessGitRunner();
+
+  try {
+    for (const angleId of listOrphanSandboxIds(probeDirPath, [])) {
+      try {
+        removeSandboxWorktree(sourceCheckout, probeDirPath, probeId, angleId, git);
+      } catch {
+      }
+    }
+  } catch {
+  }
+
+  try {
+    const listed = runGitBestEffort(git, sourceCheckout, ["branch", "--list", `probe/${probeId}/*`]);
+    for (const line of listed.stdout.split(/\r?\n/)) {
+      const branch = line.replace(/^\*/, "").trim();
+      if (!branch) continue;
+      try {
+        runGitBestEffort(git, sourceCheckout, ["branch", "-D", branch]);
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+
 export function loadProbeById(config: GrillConfig, probeId: string): ProbeSessionState | null {
   assertSafeSessionId(probeId);
   const sessionPath = probePathFor(config, probeId, "session.json");
   if (!existsSync(sessionPath)) return null;
-  const state = JSON.parse(readFileSync(sessionPath, "utf8")) as ProbeSessionState;
+  const state = readProbeSessionFile(sessionPath);
+  if (!state) return null;
   if (!state.probeId) {
     state.probeId = probeId;
   } else {
@@ -232,8 +287,34 @@ export function loadProbe(config: GrillConfig): ProbeSessionState | null {
   return loadProbeById(config, probeId);
 }
 
-function serializeProbeState(probe: ProbeSessionState): string {
-  return JSON.stringify(probe, null, 2);
+function writeFileAtomic(absolutePath: string, content: string): void {
+  mkdirSync(dirname(absolutePath), { recursive: true });
+  const tempPath = `${absolutePath}.${process.pid}.tmp`;
+  writeFileSync(tempPath, content);
+  try {
+    renameSync(tempPath, absolutePath);
+  } catch (renameError) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+    }
+    throw renameError;
+  }
+}
+
+function serializeProbeState(config: GrillConfig, probe: ProbeSessionState): string {
+  const copy: ProbeSessionState = {
+    ...probe,
+    brief: redactSecrets(probe.brief, config.apiKey),
+    angles: probe.angles?.map((angle) => {
+      const brief = redactSecrets(angle.brief, config.apiKey);
+      if (angle.source === "burner") {
+        return { ...angle, brief, hypothesis: redactSecrets(angle.hypothesis, config.apiKey) };
+      }
+      return { ...angle, brief };
+    }),
+  };
+  return JSON.stringify(copy, null, 2);
 }
 
 export function saveProbe(config: GrillConfig, probe: ProbeSessionState): void {
@@ -241,9 +322,9 @@ export function saveProbe(config: GrillConfig, probe: ProbeSessionState): void {
   ensureProbeHarnessDir(config);
   mkdirSync(probeDir(config, probe.probeId), { recursive: true });
   probe.updatedAt = new Date().toISOString();
-  writeFileSync(
+  writeFileAtomic(
     probePathFor(config, probe.probeId, "session.json"),
-    serializeProbeState(probe),
+    serializeProbeState(config, probe),
   );
   writeCurrentProbeId(config, probe.probeId);
 }
@@ -278,9 +359,9 @@ export function logProbe(
 ): void {
   const safeMessage = redactSecrets(message, config.apiKey);
   const line = formatLogLine(safeMessage);
+  process.stdout.write(line);
   const dir = probeDir(config, probe.probeId);
   if (!existsSync(dir)) return;
   const logPath = probePathFor(config, probe.probeId, "run.log");
-  const prev = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
-  writeFileSync(logPath, prev + line);
+  appendFileSync(logPath, line);
 }

@@ -1,4 +1,4 @@
-You are a forager on a read-only investigation. Your angle is answered outside this repository. Do not modify, create, or delete any file.
+You are a forager on a read-only investigation. Your angle is answered outside this repository. Do not modify, create, or delete any file, with one exception: writing your report to {{findingPath}} is required and is the only file you may create.
 
 Working directory: {{cwd}} — read-only, for version and dependency context only.
 Angle id: {{angleId}}

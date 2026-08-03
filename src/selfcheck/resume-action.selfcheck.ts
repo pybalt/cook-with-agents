@@ -123,7 +123,8 @@ function runResumeActionSelfcheck(): void {
   const intentCases: Array<{ intent: RecoveryIntent; entry: string }> = [
     { intent: "continue-rank", entry: "continue-rank" },
     { intent: "retry-child-audit", entry: "continue-rank" },
-    { intent: "retry-parent-audit", entry: "continue-rank" },
+    { intent: "retry-parent-audit", entry: "parent-audit-retry" },
+    { intent: "fix-parent-audit", entry: "parent-audit-retry" },
     { intent: "fix-on-parent", entry: "fix-on-parent" },
     { intent: "retry-plating", entry: "test-cycle" },
     { intent: "replan", entry: "new-slice" },
@@ -178,6 +179,42 @@ function runResumeActionSelfcheck(): void {
   assert(
     midRank.type === "run" && midRank.entry === "continue-rank",
     "rank phase with active wave should continue-rank",
+  );
+
+  for (const intent of ["retry-parent-audit", "fix-parent-audit"] as const) {
+    const mergeAuditRetry = resolveResumeAction({
+      phase: "merge-audit",
+      force: false,
+      failureMessage,
+      recovery: {
+        intent,
+        cause: "operational",
+        attempts: 1,
+        madeProgress: false,
+      },
+    });
+    assert(
+      mergeAuditRetry.type === "run" && mergeAuditRetry.entry === "parent-audit-retry",
+      `merge-audit phase with intent ${intent} should run parent-audit-retry`,
+    );
+  }
+
+  const mergeAuditWithChildren = resolveResumeAction({
+    phase: "merge-audit",
+    force: false,
+    failureMessage,
+    recovery: {
+      intent: "continue-rank",
+      cause: "transport",
+      attempts: 0,
+      madeProgress: false,
+    },
+    currentRankStepIds: ["alpha"],
+    childWorktreePaths: { alpha: "/tmp/step-alpha" },
+  });
+  assert(
+    mergeAuditWithChildren.type === "run" && mergeAuditWithChildren.entry === "continue-rank",
+    "merge-audit phase with active rank children should continue-rank",
   );
 
   const blocked = formatResumeFailureMessage(

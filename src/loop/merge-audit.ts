@@ -28,12 +28,14 @@ function mergeAuditPromptVars(
   config: GrillConfig,
   session: SessionState,
   stepId: string,
+  childWorktreePaths?: Record<string, string>,
 ): Record<string, string> {
   const id = session.sessionId;
+  const childPaths = childWorktreePaths ?? session.childWorktreePaths;
   return {
     stepId,
     planPath: `${config.kitchenDir}/dishes/${id}/PLAN.md`,
-    childWorktreePath: session.childWorktreePaths?.[stepId] ?? "(child worktree path not recorded)",
+    childWorktreePath: childPaths?.[stepId] ?? "(child worktree path not recorded)",
     parentWorktreePath: session.parentWorktreePath ?? config.cwd,
     childBranch: childBranchName(id, stepId),
     parentBranch: parentBranchName(id),
@@ -119,12 +121,12 @@ export function createChefMergeAuditPorts(
       }
       return audit;
     },
-    async runParentMergeAudit(stepId) {
+    async runParentMergeAudit(stepId, childWorktreePaths) {
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
       const prompt = fill(
         chefMergeAuditParentPrompt,
-        mergeAuditPromptVars(harnessConfig, session, stepId),
+        mergeAuditPromptVars(harnessConfig, session, stepId, childWorktreePaths),
       );
       const audit = await runMergeAuditWithFormatReprompt(
         harnessConfig,

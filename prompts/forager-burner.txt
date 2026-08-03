@@ -42,7 +42,7 @@ Output contract — the token budget is hard:
 - Use INCONCLUSIVE when the test cannot discriminate, and say why in `reasoning`.
 
 Rules:
-- Never touch anything outside {{sandboxPath}}.
+- Never touch anything outside {{sandboxPath}}, with one exception: writing your report to {{findingPath}} is required. That path is absolute and lives outside the sandbox; it is the only write allowed outside {{sandboxPath}}.
 - Never weaken, skip, delete, or special-case a test to make the focal test pass. Doing so makes the result worthless and the chef will reject it.
 - Your patch is a spike, not an implementation. Minimal and targeted beats complete.
 

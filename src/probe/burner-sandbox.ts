@@ -41,6 +41,7 @@ export interface BurnerSandboxPorts {
   runForager(input: BurnerForagerRunInput): Promise<BurnerForagerRunResult>;
   runArgvCommand(cwd: string, testCommand: string): TestResult;
   logProbe(config: GrillConfig, probe: ProbeSessionState, message: string): void;
+  saveProbe?(config: GrillConfig, probe: ProbeSessionState): void;
 }
 
 export interface BurnerRunResult {
@@ -48,6 +49,9 @@ export interface BurnerRunResult {
 }
 
 function regressionTestCommands(config: GrillConfig): string[] {
+  if (config.testCommands.length === 0) {
+    return [];
+  }
   return config.testCommands.slice(1);
 }
 
@@ -188,15 +192,10 @@ export async function runBurner(
   const focalTest = spec.test;
   const regressionTests = regressionTestCommands(config);
   const regressionTestsLabel = formatRegressionTestsLabel(regressionTests);
-  const findingPath = probeHarnessRelativePath(
-    config,
-    probe.probeId,
-    `findings/${angleId}.md`,
-  );
+  const findingPath = probePathFor(config, probe.probeId, `findings/${angleId}.md`);
 
   let sandboxRef: SandboxWorktreeRef | null = null;
   let baseCommit: string | null = null;
-  let foragerFailed = false;
 
   try {
     sandboxRef = ensureSandboxWorktree(
@@ -207,6 +206,7 @@ export async function runBurner(
       ports.git,
     );
     setSandboxPath(probe, angleId, sandboxRef.path);
+    ports.saveProbe?.(config, probe);
     ports.logProbe(
       config,
       probe,
@@ -248,7 +248,6 @@ export async function runBurner(
       proposedVerdict = parseProposedBurnerVerdict(`${foragerOutput}\n${reportBody}`) ?? "INCONCLUSIVE";
       iterations = parseIterations(reportBody);
     } catch {
-      foragerFailed = true;
       proposedVerdict = "INCONCLUSIVE";
       iterations = 0;
     }
@@ -308,10 +307,6 @@ export async function runBurner(
       );
     }
 
-    if (foragerFailed && !reportBody.includes("reasoning:")) {
-      reportBody = `${reportBody}\nreasoning: forager failed before completing`;
-    }
-
     return { reportBody };
   } finally {
     if (sandboxRef) {
@@ -323,6 +318,7 @@ export async function runBurner(
         ports.git,
       );
       clearSandboxPath(probe, angleId);
+      ports.saveProbe?.(config, probe);
       ports.logProbe(config, probe, `burner ${angleId} — sandbox killed`);
     }
   }

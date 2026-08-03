@@ -79,7 +79,6 @@ export class CursorCookSession implements CookSessionPort {
       await agent[Symbol.asyncDispose]();
     } catch {
     }
-    this.notifySessionId(undefined);
   }
 
   private async createFreshAgent(reason: string): Promise<void> {

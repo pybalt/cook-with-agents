@@ -1,4 +1,5 @@
 import { classifyFailure } from "../agents/failure-taxonomy.js";
+import { LockHeldError } from "../kitchen/lock.js";
 import { transportBackoffMs } from "../loop/transport-retry.js";
 import type { FailureClass } from "../agents/failure-taxonomy.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
@@ -71,6 +72,9 @@ export function classifyWaitOutcome(
   outcome: RunnerOutcome,
   session: SessionState,
 ): FailureClass | "ok" {
+  if (outcome.kind === "throw" && outcome.error instanceof LockHeldError) {
+    return "transport";
+  }
   const runnerClass = classifyRunnerOutcome(outcome);
   if (runnerClass !== "ok") {
     return runnerClass;

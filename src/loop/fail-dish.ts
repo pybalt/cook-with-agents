@@ -10,6 +10,9 @@ export function failDishOnProviderFatal(
   phaseLabel: string,
   err: unknown,
 ): void {
+  if (session.phase === "failed") {
+    return;
+  }
   const detail = err instanceof Error ? err.message : String(err);
   appendRecoveryNotes(session, `Provider fatal during ${phaseLabel}: ${detail}`);
   session.phase = "failed";

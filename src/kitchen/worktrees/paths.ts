@@ -49,6 +49,11 @@ export function isPathInsideDishSession(dishSessionDir: string, targetPath: stri
   }
 }
 
+export function normalizeForCompare(path: string): string {
+  const resolved = resolve(path).replace(/\\/g, "/");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 export function worktreePathHoldingBranch(
   gitListOutput: string,
   branch: string,
@@ -70,13 +75,13 @@ export function worktreePathHoldingBranch(
 }
 
 export function isRegisteredWorktreePath(gitListOutput: string, targetPath: string): boolean {
-  const normalized = resolve(targetPath);
+  const normalized = normalizeForCompare(targetPath);
   for (const line of gitListOutput.split(/\r?\n/)) {
     if (!line.startsWith("worktree ")) {
       continue;
     }
     const listedPath = line.slice("worktree ".length).trim();
-    if (resolve(listedPath) === normalized) {
+    if (normalizeForCompare(listedPath) === normalized) {
       return true;
     }
   }

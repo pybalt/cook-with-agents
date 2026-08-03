@@ -53,20 +53,38 @@ async function runParentReviewFixSelfcheck(): Promise<void> {
     session.parentWorktreePath = parentPath;
     saveSession(config, session);
 
-    let cookCwd: string | null = null;
-    const cook: CookPort = {
-      async send(_prompt: string) {
-        cookCwd = parentPath;
-        writeFileSync(join(parentPath, "fix.txt"), "fixed\n");
-        return "applied review fix";
-      },
-      async cancelActiveRun() {},
-      async close() {},
+    let recordedCookCwd: string | null = null;
+    const createCook = (cwd: string): CookPort => {
+      recordedCookCwd = cwd;
+      return {
+        async send(_prompt: string) {
+          writeFileSync(join(cwd, "fix.txt"), "fixed\n");
+          return "applied review fix";
+        },
+        async cancelActiveRun() {},
+        async close() {},
+      };
     };
+
+    const expectedParentPath = session.parentWorktreePath;
+    assert(expectedParentPath !== undefined, "session should carry the parent worktree path");
+    const cook = createCook(expectedParentPath!);
 
     const outcome = await runParentReviewFix(config, session, cook, "fix review issues");
     assert(outcome.type === "fixed", `expected fixed, got ${outcome.type}`);
-    assert(cookCwd === parentPath, "review fix must run on parent worktree path");
+    assert(
+      recordedCookCwd === expectedParentPath,
+      "review fix cook must be bound to the session parent worktree path",
+    );
+    assert(
+      runGitOrThrow(git, parentPath, ["log", "-1", "--format=%s"]).stdout.trim() ===
+        `cook: review fix slice ${session.sliceIndex}`,
+      "review fix commit should land in the parent worktree",
+    );
+    assert(
+      runGitOrThrow(git, parentPath, ["status", "--porcelain"]).stdout.trim() === "",
+      "review fix should leave the parent worktree clean",
+    );
 
     const handle = handleParentReviewFixOutcome(config, session, outcome);
     assert(handle === "continue", "successful parent fix should continue test cycle");

@@ -1,13 +1,22 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
 import { runGrillLoop } from "../loop/loop.js";
 import type { LoopPorts } from "../loop/loop-ports.js";
-import { loadSession, pathFor } from "../kitchen/state.js";
+import {
+  initSession,
+  loadSession,
+  pathFor,
+  saveSession,
+  setCurrentRankStep,
+  setCurrentRankStepIds,
+} from "../kitchen/state.js";
 import type { GrillRunOptions, SessionState } from "../types/types.js";
 import type { RankWidth1Deps } from "../loop/rank-width1.js";
 import {
+  mergeAuditVerdictResult,
   stubChildMergeAudit,
   stubParentMergeAudit,
 } from "../loop/merge-audit-stub.js";
@@ -65,6 +74,29 @@ function isReviewPrompt(prompt: string): boolean {
   return prompt.includes("You are the chef reviewing");
 }
 
+function initMockGitRepo(path: string): void {
+  if (existsSync(join(path, ".git"))) {
+    return;
+  }
+  mkdirSync(path, { recursive: true });
+  const git = (args: string[]): void => {
+    const result = spawnSync("git", args, {
+      cwd: path,
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    });
+    if (result.status !== 0) {
+      throw new Error(`loop-mocked selfcheck failed: git ${args.join(" ")}: ${result.stderr}`);
+    }
+  };
+  git(["init"]);
+  git(["config", "user.email", "loop-mock@example.com"]);
+  git(["config", "user.name", "Loop Mock"]);
+  writeFileSync(join(path, "README.md"), "mock parent\n");
+  git(["add", "README.md"]);
+  git(["commit", "-m", "mock parent init"]);
+}
+
 function createMockRankDeps(
   cwd: string,
   config: GrillRunOptions,
@@ -87,7 +119,7 @@ function createMockRankDeps(
     worktrees: {
       ensureParentWorktree: () => {
         const { parentPath } = dishPaths();
-        mkdirSync(parentPath, { recursive: true });
+        initMockGitRepo(parentPath);
         return { path: parentPath, branch: "parent" };
       },
       ensureChildWorktree: (_ctx, stepId) => {
@@ -188,7 +220,9 @@ function createMockPorts(
     },
     acquireHarnessLock: () => ({
       ownerToken: "mock",
-      heartbeat() {},
+      heartbeat() {
+        return true;
+      },
       release() {},
     }),
     installSignalHandlers: () => () => {},
@@ -606,7 +640,9 @@ async function runDriftedCurrentStepRepairSelfcheck(): Promise<void> {
       },
       acquireHarnessLock: () => ({
         ownerToken: "mock",
-        heartbeat() {},
+        heartbeat() {
+          return true;
+        },
         release() {},
       }),
       installSignalHandlers: () => () => {},
@@ -628,6 +664,153 @@ async function runDriftedCurrentStepRepairSelfcheck(): Promise<void> {
   });
 }
 
+function seedParentAuditRetrySession(options: GrillRunOptions): SessionState {
+  const session = initSession(options, options.spec);
+  session.phase = "recovery";
+  session.recovery = {
+    intent: "retry-parent-audit",
+    cause: "transport",
+    attempts: 1,
+    madeProgress: false,
+  };
+  session.mergedRankStepIds = ["step-0"];
+  session.childWorktreePaths = {};
+  setCurrentRankStepIds(session, ["step-0"]);
+  setCurrentRankStep(session, "step-0");
+  saveSession(options, session);
+  writeFileSync(pathFor(options, session.sessionId, "PLAN.md"), mockPlanForSlice(0));
+  return session;
+}
+
+async function runParentAuditRetryPassSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    const options = makeBaseOptions(cwd, {} as LoopPorts, { resume: true });
+    const seeded = seedParentAuditRetrySession(options);
+    const parentAuditCalls: Array<{ stepId: string; childPaths?: Record<string, string> }> = [];
+    options.ports = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: DONE"],
+      ["implemented"],
+      tracker,
+    );
+    options.rankWidth1Deps = {
+      ...createMockRankDeps(cwd, options, removed),
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: async (stepId, childWorktreePaths) => {
+          parentAuditCalls.push({ stepId, childPaths: childWorktreePaths });
+          return mergeAuditVerdictResult("PASS", "parent", "parent audit PASS");
+        },
+      },
+    };
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 0, "parent audit retry PASS should exit 0");
+    assert(parentAuditCalls.length === 1, "parent audit should run exactly once");
+    assert(
+      parentAuditCalls[0]!.stepId === "step-0",
+      "parent audit should target the wave representative step",
+    );
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after audit retry");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "done", "parent audit PASS should finish the dish");
+    assert(loaded.recovery === undefined, "parent audit PASS should clear recovery");
+    assert(
+      tracker.lastTestCwd !== null && tracker.lastTestCwd === loaded.parentWorktreePath,
+      "test cycle should run on the parent worktree after parent audit PASS",
+    );
+
+    const plan = readFileSync(pathFor(options, seeded.sessionId, "PLAN.md"), "utf8");
+    assert(plan.includes("- [x] Step 0:"), "parent audit PASS should mark the wave step complete");
+  });
+}
+
+async function runParentAuditRetryFixThenPassSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    const options = makeBaseOptions(cwd, {} as LoopPorts, { resume: true });
+    const seeded = seedParentAuditRetrySession(options);
+    const parentAuditCalls: string[] = [];
+    const cookSends: string[] = [];
+    const basePorts = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: DONE"],
+      ["parent fix applied"],
+      tracker,
+    );
+    options.ports = {
+      ...basePorts,
+      createCook: (params) => {
+        const inner = basePorts.createCook(params);
+        return {
+          agentId: inner.agentId,
+          async send(prompt: string) {
+            cookSends.push(prompt);
+            return inner.send(prompt);
+          },
+          cancelActiveRun: () => inner.cancelActiveRun(),
+          close: () => inner.close(),
+        };
+      },
+    };
+    options.rankWidth1Deps = {
+      ...createMockRankDeps(cwd, options, removed),
+      mergeAudit: {
+        runChildMergeAudit: stubChildMergeAudit,
+        runParentMergeAudit: async (stepId) => {
+          parentAuditCalls.push(stepId);
+          return parentAuditCalls.length === 1
+            ? mergeAuditVerdictResult("FIX", "parent", "parent audit FIX")
+            : mergeAuditVerdictResult("PASS", "parent", "parent audit PASS");
+        },
+      },
+    };
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 0, "parent audit retry FIX then PASS should exit 0");
+    assert(parentAuditCalls.length === 2, "parent audit should be retried after the fix");
+    assert(
+      parentAuditCalls[0] === "step-0" && parentAuditCalls[1] === "step-0",
+      "both parent audits should target the wave representative step",
+    );
+    assert(cookSends.length === 1, "fix-on-parent cook should run exactly once");
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after audit retry fix");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "done", "FIX then PASS should finish the dish");
+    assert(loaded.recovery === undefined, "FIX then PASS should clear recovery");
+    assert(
+      loaded.parentAuditFixAttempts === undefined,
+      "parent audit fix attempts should reset after PASS",
+    );
+    assert(
+      tracker.lastCookCwd === loaded.parentWorktreePath,
+      "fix-on-parent cook should run in the parent worktree",
+    );
+    assert(
+      tracker.lastTestCwd !== null && tracker.lastTestCwd === loaded.parentWorktreePath,
+      "test cycle should run on the parent worktree after the retried audit PASSes",
+    );
+
+    const plan = readFileSync(pathFor(options, seeded.sessionId, "PLAN.md"), "utf8");
+    assert(plan.includes("- [x] Step 0:"), "retried parent audit PASS should mark the wave step complete");
+  });
+}
+
 async function runLoopMockedSelfcheck(): Promise<void> {
   await runPassThenDoneSelfcheck();
   await runDriftedCurrentStepRepairSelfcheck();
@@ -638,6 +821,8 @@ async function runLoopMockedSelfcheck(): Promise<void> {
   await runBlockedSelfcheck();
   await runShutdownCancelsChildSelfcheck();
   await runTransportExhaustionSelfcheck();
+  await runParentAuditRetryPassSelfcheck();
+  await runParentAuditRetryFixThenPassSelfcheck();
 }
 
 await runLoopMockedSelfcheck();

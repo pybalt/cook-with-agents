@@ -60,6 +60,7 @@ export type RecoveryIntent =
   | "continue-rank"
   | "retry-child-audit"
   | "retry-parent-audit"
+  | "fix-parent-audit"
   | "fix-on-parent"
   | "retry-plating"
   | "replan";
@@ -110,6 +111,8 @@ export interface SessionState {
   mergeAuditNotes?: string;
   recoveryNotes?: string;
   recovery?: RecoveryState;
+  mergeAuditFixAttempts?: number;
+  parentAuditFixAttempts?: number;
   platingCheckpoint?: PlatingCheckpoint;
   currentStepScopeHash?: string;
   serviceSummaryPath?: string;

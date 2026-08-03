@@ -1,5 +1,11 @@
 import { runGitBestEffort, runGitOrThrow, createProcessGitRunner, type GitRunner } from "./git-runner.js";
 
+export const HARNESS_COMMIT_PREFIXES = [
+  "child: sync before rebase",
+  "parent: sync before merge",
+  "cook-recovery:",
+] as const;
+
 export function commitWorktreeIfDirty(
   worktreePath: string,
   message: string,

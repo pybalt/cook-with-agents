@@ -49,6 +49,7 @@ export interface ProbeSessionState {
   burnerOutcomes?: BurnerOutcome[];
   sandboxPaths?: Record<string, string>;
   findingsPath?: string;
+  failureReason?: string;
   sourceCheckoutPath: string;
   startedAt: string;
   updatedAt: string;

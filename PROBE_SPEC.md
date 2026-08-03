@@ -345,7 +345,7 @@ Use BLOCKED only when the brief is too empty to partition; give the reason in on
 ### 5.2 `prompts/forager-codebase.txt`
 
 ```
-You are a forager on a read-only investigation. You explore one angle and report evidence. Do not modify, create, or delete any file.
+You are a forager on a read-only investigation. You explore one angle and report evidence. Do not modify, create, or delete any file, with one exception: writing your report to {{findingPath}} is required and is the only file you may create.
 
 Working directory: {{cwd}}
 Angle id: {{angleId}}
@@ -385,7 +385,7 @@ Use BLOCKED when you could not inspect what the angle requires; name the obstacl
 ### 5.3 `prompts/forager-web.txt`
 
 ```
-You are a forager on a read-only investigation. Your angle is answered outside this repository. Do not modify, create, or delete any file.
+You are a forager on a read-only investigation. Your angle is answered outside this repository. Do not modify, create, or delete any file, with one exception: writing your report to {{findingPath}} is required and is the only file you may create.
 
 Working directory: {{cwd}} — read-only, for version and dependency context only.
 Angle id: {{angleId}}
@@ -472,7 +472,7 @@ Output contract — the token budget is hard:
 - Use INCONCLUSIVE when the test cannot discriminate, and say why in `reasoning`.
 
 Rules:
-- Never touch anything outside {{sandboxPath}}.
+- Never touch anything outside {{sandboxPath}}, with one exception: writing your report to {{findingPath}} is required. That path is absolute and lives outside the sandbox; it is the only write allowed outside {{sandboxPath}}.
 - Never weaken, skip, delete, or special-case a test to make the focal test pass. Doing so makes the result worthless and the chef will reject it.
 - Your patch is a spike, not an implementation. Minimal and targeted beats complete.
 

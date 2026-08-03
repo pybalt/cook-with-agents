@@ -5,8 +5,10 @@ import { runGitBestEffort, runGitOrThrow, type GitRunner } from "./git-runner.js
 import { probeLayout } from "./layout.js";
 import {
   isRegisteredWorktreePath,
-  worktreeHasGitMarker,
+  normalizeForCompare,
+  worktreePathHoldingBranch,
 } from "./paths.js";
+import { WorktreeBranchHeldError } from "./types.js";
 
 export interface SandboxWorktreeRef {
   angleId: string;
@@ -18,15 +20,33 @@ function listWorktrees(git: GitRunner, sourceCheckout: string): string {
   return runGitOrThrow(git, sourceCheckout, ["worktree", "list", "--porcelain"]).stdout;
 }
 
+function listWorktreesBestEffort(git: GitRunner, sourceCheckout: string): string | null {
+  try {
+    return listWorktrees(git, sourceCheckout);
+  } catch {
+    return null;
+  }
+}
+
+function runGitQuiet(git: GitRunner, sourceCheckout: string, args: readonly string[]): void {
+  try {
+    runGitBestEffort(git, sourceCheckout, args);
+  } catch {
+  }
+}
+
 function pruneWorktrees(git: GitRunner, sourceCheckout: string): void {
-  runGitBestEffort(git, sourceCheckout, ["worktree", "prune"]);
+  runGitQuiet(git, sourceCheckout, ["worktree", "prune"]);
 }
 
 function removeDirectoryIfPresent(path: string): void {
   if (!existsSync(path)) {
     return;
   }
-  rmSync(path, { recursive: true, force: true });
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+  }
 }
 
 function removeRegisteredWorktree(
@@ -34,39 +54,47 @@ function removeRegisteredWorktree(
   sourceCheckout: string,
   worktreePath: string,
 ): void {
-  const listed = listWorktrees(git, sourceCheckout);
-  if (!isRegisteredWorktreePath(listed, worktreePath)) {
+  const listed = listWorktreesBestEffort(git, sourceCheckout);
+  if (listed !== null && !isRegisteredWorktreePath(listed, worktreePath)) {
     removeDirectoryIfPresent(worktreePath);
     pruneWorktrees(git, sourceCheckout);
     return;
   }
-  runGitBestEffort(git, sourceCheckout, ["worktree", "remove", "--force", worktreePath]);
+  runGitQuiet(git, sourceCheckout, ["worktree", "remove", "--force", worktreePath]);
   removeDirectoryIfPresent(worktreePath);
   pruneWorktrees(git, sourceCheckout);
 }
 
 function deleteBranchBestEffort(git: GitRunner, sourceCheckout: string, branch: string): void {
-  runGitBestEffort(git, sourceCheckout, ["branch", "-D", branch]);
+  runGitQuiet(git, sourceCheckout, ["branch", "-D", branch]);
 }
 
-function isWorktreeUsable(
-  git: GitRunner,
-  sourceCheckout: string,
-  worktreePath: string,
-): boolean {
-  const listed = listWorktrees(git, sourceCheckout);
-  return isRegisteredWorktreePath(listed, worktreePath) && worktreeHasGitMarker(worktreePath);
+function isPathInsideProbeSession(probeDir: string, probeId: string, targetPath: string): boolean {
+  try {
+    probeLayout(probeDir, probeId).assertPathInsideSession(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function healStaleWorktreeRegistration(
+function releaseBranchHolderOrThrow(
   git: GitRunner,
   sourceCheckout: string,
-  worktreePath: string,
+  probeDir: string,
+  probeId: string,
+  branch: string,
+  targetPath: string,
 ): void {
-  if (isWorktreeUsable(git, sourceCheckout, worktreePath)) {
+  const holder = worktreePathHoldingBranch(listWorktrees(git, sourceCheckout), branch);
+  if (holder === null || normalizeForCompare(holder) === normalizeForCompare(targetPath)) {
     return;
   }
-  removeRegisteredWorktree(git, sourceCheckout, worktreePath);
+  if (isPathInsideProbeSession(probeDir, probeId, holder)) {
+    removeRegisteredWorktree(git, sourceCheckout, holder);
+    return;
+  }
+  throw new WorktreeBranchHeldError(branch, holder, sourceCheckout);
 }
 
 function ensureTreesRoot(layout: ReturnType<typeof probeLayout>): string {
@@ -93,21 +121,11 @@ export function ensureSandboxWorktree(
   const path = layout.childPath(angleId);
   const branch = layout.branchName(angleId);
 
-  if (isWorktreeUsable(git, resolvedSource, path)) {
-    return { angleId, path, branch };
-  }
+  releaseBranchHolderOrThrow(git, resolvedSource, probeDir, probeId, branch, path);
+  removeRegisteredWorktree(git, resolvedSource, path);
+  deleteBranchBestEffort(git, resolvedSource, branch);
 
-  healStaleWorktreeRegistration(git, resolvedSource, path);
-
-  const branchExists =
-    runGitBestEffort(git, resolvedSource, ["show-ref", "--verify", `refs/heads/${branch}`])
-      .exitCode === 0;
-
-  if (branchExists) {
-    runGitOrThrow(git, resolvedSource, ["worktree", "add", path, branch]);
-  } else {
-    runGitOrThrow(git, resolvedSource, ["worktree", "add", "-b", branch, path, "HEAD"]);
-  }
+  runGitOrThrow(git, resolvedSource, ["worktree", "add", "-b", branch, path, "HEAD"]);
 
   return { angleId, path, branch };
 }

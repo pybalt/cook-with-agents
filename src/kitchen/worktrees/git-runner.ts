@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { devNull } from "node:os";
 import { WorktreeGitCommandError, WorktreeGitTimeoutError } from "./types.js";
 
 export interface GitRunResult {
@@ -28,8 +29,10 @@ function isLockError(stderr: string): boolean {
   return LOCK_ERROR_PATTERN.test(stderr);
 }
 
+const NO_HOOKS_ARGS = ["-c", `core.hooksPath=${devNull}`] as const;
+
 function spawnGitOnce(args: readonly string[], cwd: string): GitRunResult & { timedOut: boolean } {
-  const result = spawnSync("git", [...args], {
+  const result = spawnSync("git", [...NO_HOOKS_ARGS, ...args], {
     cwd,
     encoding: "utf8",
     timeout: GIT_TIMEOUT_MS,

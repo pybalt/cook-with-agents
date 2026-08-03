@@ -1,8 +1,11 @@
 import type { GrillConfig, SessionState } from "../types/types.js";
+import { parsePlanDag } from "../dag/index.js";
 import {
   appendRecoveryNotes,
+  clearSessionRecovery,
   forgetExecutorAgentId,
   log,
+  readPlanMarkdown,
   saveSession,
   setSessionRecovery,
   writeReview,
@@ -14,8 +17,20 @@ import { escalateTransportExhaustion } from "./transport-retry.js";
 export type Width1CookHandle = "continue" | "stop" | "fix-on-child";
 
 function extractBlockedLine(output: string): string {
-  const match = output.match(/^\s*(BLOCKED:.*)$/m);
-  return match?.[1]?.trim() ?? "BLOCKED: (no reason given)";
+  const trimmed = output.trimStart();
+  if (!trimmed.startsWith("BLOCKED:")) {
+    return "BLOCKED: (no reason given)";
+  }
+  return trimmed.split(/\r?\n/, 1)[0]!.trim();
+}
+
+function planFullyCooked(config: GrillConfig, session: SessionState): boolean {
+  try {
+    const steps = parsePlanDag(readPlanMarkdown(config, session));
+    return steps.length > 0 && steps.every((step) => step.done);
+  } catch {
+    return false;
+  }
 }
 
 function writeCookBlockedReview(
@@ -61,15 +76,37 @@ export function handleWidth1CookOutcome(
       log(config, session, "grease fire on the line — cook yelled BLOCKED");
       return "stop";
     case "no-ready-step":
+      if (planFullyCooked(config, session)) {
+        session.phase = "done";
+        finalizeDishTerminalState(config, session);
+        log(config, session, "plan complete — finishing service");
+        return "stop";
+      }
       session.phase = "failed";
       finalizeDishTerminalState(config, session);
       log(config, session, "no ready plan step for rank wave");
       return "stop";
     case "merge-conflict":
+      session.phase = "fix";
+      session.currentRankId = outcome.stepId;
+      saveSession(config, session);
+      log(
+        config,
+        session,
+        `rank halted — merge-conflict on step ${outcome.stepId} — fix-on-child`,
+      );
+      return "fix-on-child";
     case "merge-recovery-failed":
+      setSessionRecovery(session, {
+        intent: "replan",
+        cause: "infrastructure",
+        stepId: outcome.stepId,
+        attempts: 0,
+        madeProgress: false,
+      });
       session.phase = "recovery";
       saveSession(config, session);
-      log(config, session, `rank halted — ${outcome.type} on step ${outcome.stepId}`);
+      log(config, session, `rank halted — merge-recovery-failed on step ${outcome.stepId}`);
       return "stop";
     case "audit-fix":
       if (outcome.scope === "child") {
@@ -82,6 +119,13 @@ export function handleWidth1CookOutcome(
         );
         return "fix-on-child";
       }
+      setSessionRecovery(session, {
+        intent: "fix-parent-audit",
+        cause: "operational",
+        stepId: outcome.stepId,
+        attempts: 0,
+        madeProgress: true,
+      });
       session.phase = "recovery";
       saveSession(config, session);
       log(
@@ -111,6 +155,13 @@ export function handleWidth1CookOutcome(
       );
       return "stop";
     case "audit-rollback":
+      setSessionRecovery(session, {
+        intent: "replan",
+        cause: "operational",
+        stepId: outcome.stepId,
+        attempts: 0,
+        madeProgress: false,
+      });
       session.phase = "recovery";
       saveSession(config, session);
       log(config, session, `merge audit rollback on step ${outcome.stepId}`);
@@ -120,6 +171,13 @@ export function handleWidth1CookOutcome(
         session,
         `Rank ${phase} cancelled by shutdown before merge; child worktree retained for resume`,
       );
+      setSessionRecovery(session, {
+        intent: "continue-rank",
+        cause: "operational",
+        stepId: session.currentRankId,
+        attempts: 0,
+        madeProgress: true,
+      });
       session.phase = "recovery";
       saveSession(config, session);
       log(config, session, "shutdown interrupted rank cook — dish in recovery");
@@ -158,6 +216,7 @@ export function handleWidth1CookOutcome(
       log(config, session, `rank cook failed on step ${outcome.stepId} — dish in recovery`);
       return "stop";
     case "implemented":
+      clearSessionRecovery(session);
       saveSession(config, session);
       return "continue";
   }
@@ -172,6 +231,13 @@ export function escalateMergeAuditFixAttempts(
     session,
     `Merge audit fix attempts exhausted on child for step "${stepId}"; chef replan required`,
   );
+  setSessionRecovery(session, {
+    intent: "replan",
+    cause: "operational",
+    stepId,
+    attempts: 0,
+    madeProgress: false,
+  });
   session.phase = "recovery";
   saveSession(config, session);
   log(config, session, `merge audit fix cap reached on step ${stepId} — recovery`);

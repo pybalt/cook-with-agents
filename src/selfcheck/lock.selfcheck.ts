@@ -98,6 +98,12 @@ function isProcessAlive(pid: number): boolean {
 function runLockSelfcheck(): void {
   const cwd = mkdtempSync(join(tmpdir(), "grill-lock-selfcheck-"));
   const config = makeConfig(cwd);
+  const spawnedHolders: ReturnType<typeof spawn>[] = [];
+
+  const trackHolder = (holder: ReturnType<typeof spawn>): ReturnType<typeof spawn> => {
+    spawnedHolders.push(holder);
+    return holder;
+  };
 
   try {
     const lock = acquireHarnessLock(config);
@@ -108,7 +114,7 @@ function runLockSelfcheck(): void {
     assert(acquiredV2.ownerToken === lock.ownerToken, "lock should expose matching ownerToken");
     lock.release();
     assert(!existsSync(lockPath(config)), "release should remove kitchen.lock");
-    lock.heartbeat();
+    assert(lock.heartbeat() === false, "heartbeat after release should report failure");
     assert(!existsSync(lockPath(config)), "heartbeat after release should be a no-op");
 
     const stalePid = deadChildPid();
@@ -126,16 +132,31 @@ function runLockSelfcheck(): void {
 
     const liveLock = acquireHarnessLock(config);
     const livePath = lockPath(config);
-    const beforeHeartbeat = readV2Lock(livePath)!.heartbeatAt;
-    liveLock.heartbeat();
+    const staleHeartbeatIso = "2000-01-01T00:00:00.000Z";
+    const staleContents = readV2Lock(livePath)!;
+    staleContents.heartbeatAt = staleHeartbeatIso;
+    writeFileSync(livePath, `${JSON.stringify(staleContents)}\n`);
+    const heartbeatOk = liveLock.heartbeat();
     const afterHeartbeat = readV2Lock(livePath)!.heartbeatAt;
-    assert(afterHeartbeat !== beforeHeartbeat, "matching ownerToken heartbeat should update heartbeatAt");
+    assert(heartbeatOk === true, "matching ownerToken heartbeat should report success");
+    assert(
+      afterHeartbeat !== staleHeartbeatIso,
+      "matching ownerToken heartbeat should update heartbeatAt",
+    );
+    assert(
+      Date.parse(afterHeartbeat) > Date.parse(staleHeartbeatIso),
+      "heartbeat should refresh heartbeatAt beyond the stale timestamp",
+    );
 
     const wrongTokenContents = readV2Lock(livePath)!;
     wrongTokenContents.ownerToken = "wrong-owner-token";
     writeFileSync(livePath, `${JSON.stringify(wrongTokenContents)}\n`);
-    liveLock.heartbeat();
+    const wrongTokenHeartbeatOk = liveLock.heartbeat();
     const afterWrongHeartbeat = readV2Lock(livePath)!.heartbeatAt;
+    assert(
+      wrongTokenHeartbeatOk === false,
+      "wrong ownerToken heartbeat should report failure",
+    );
     assert(
       afterWrongHeartbeat === wrongTokenContents.heartbeatAt,
       "wrong ownerToken heartbeat should not mutate lock",
@@ -171,10 +192,12 @@ function runLockSelfcheck(): void {
     `;
     const holderPath = join(cwd, "holder.js");
     writeFileSync(holderPath, holderScript);
-    const holder = spawn(process.execPath, [holderPath, livePath2, staleAt], {
-      cwd,
-      stdio: "ignore",
-    });
+    const holder = trackHolder(
+      spawn(process.execPath, [holderPath, livePath2, staleAt], {
+        cwd,
+        stdio: "ignore",
+      }),
+    );
     assert(holder.pid != null, "holder spawn should return pid");
     let holderReady = false;
     for (let i = 0; i < 50; i++) {
@@ -187,6 +210,14 @@ function runLockSelfcheck(): void {
     }
     assert(holderReady, "holder should write stale v2 lock");
 
+    const killCalls: { pid: number; signal: string | number | undefined }[] = [];
+    const originalKill = process.kill;
+    if (process.platform === "win32") {
+      process.kill = ((pid: number, signal?: string | number) => {
+        killCalls.push({ pid, signal });
+        return originalKill.call(process, pid, signal as never);
+      }) as typeof process.kill;
+    }
     let stealThrew = false;
     try {
       acquireHarnessLock(config, { takeoverStale: false });
@@ -194,8 +225,18 @@ function runLockSelfcheck(): void {
       stealThrew = true;
       assert(err instanceof LockHeldError, "live stale lock without takeover should throw LockHeldError");
       assert((err as LockHeldError).holderPid === holder.pid, "live stale lock error should include holder pid");
+    } finally {
+      if (process.platform === "win32") {
+        process.kill = originalKill;
+      }
     }
     assert(stealThrew, "live stale lock without takeover should not steal");
+    if (process.platform === "win32") {
+      assert(
+        !killCalls.some((call) => call.pid === holder.pid && call.signal === "SIGTERM"),
+        "win32 stale live holder without takeoverStale must not be signalled",
+      );
+    }
     assert(readV2Lock(livePath2)?.ownerToken === "holder-token", "holder lock should remain after failed steal");
 
     try {
@@ -207,10 +248,12 @@ function runLockSelfcheck(): void {
     const takeoverHolderPath = join(cwd, "takeover-holder.js");
     writeFileSync(takeoverHolderPath, holderScript);
     const takeoverLivePath = lockPath(config);
-    const takeoverHolder = spawn(process.execPath, [takeoverHolderPath, takeoverLivePath, staleAt], {
-      cwd,
-      stdio: "ignore",
-    });
+    const takeoverHolder = trackHolder(
+      spawn(process.execPath, [takeoverHolderPath, takeoverLivePath, staleAt], {
+        cwd,
+        stdio: "ignore",
+      }),
+    );
     assert(takeoverHolder.pid != null, "takeover holder spawn should return pid");
     let takeoverHolderReady = false;
     for (let i = 0; i < 50; i++) {
@@ -249,9 +292,11 @@ function runLockSelfcheck(): void {
     const corruptLiveCwd = mkdtempSync(join(tmpdir(), "grill-lock-corrupt-live-"));
     const corruptLiveConfig = makeConfig(corruptLiveCwd);
     mkdirSync(resolve(corruptLiveCwd, corruptLiveConfig.kitchenDir), { recursive: true });
-    const corruptChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      stdio: "ignore",
-    });
+    const corruptChild = trackHolder(
+      spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      }),
+    );
     assert(corruptChild.pid != null, "corrupt live holder spawn should return pid");
     writeFileSync(
       lockPath(corruptLiveConfig),
@@ -284,11 +329,16 @@ function runLockSelfcheck(): void {
       "corrupt lock message should describe fail-closed case",
     );
   } finally {
+    for (const holder of spawnedHolders) {
+      try {
+        holder.kill("SIGKILL");
+      } catch {
+      }
+    }
     try {
       rmSync(resolve(cwd, config.kitchenDir), { recursive: true, force: true });
       rmSync(cwd, { recursive: true, force: true });
     } catch {
-      // Windows may retain temp dirs until child processes exit
     }
   }
 }

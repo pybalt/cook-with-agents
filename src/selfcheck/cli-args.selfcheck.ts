@@ -485,6 +485,138 @@ function runCliArgsSelfcheck(): void {
   } finally {
     rmSync(emptyCwd, { recursive: true, force: true });
   }
+
+  const waitTakeover = parseArgs(["wait", "--takeover-stale", "20260101T000000Z-bbbb"]);
+  assert(waitTakeover.command === "wait", "wait --takeover-stale should parse as wait command");
+  assert(waitTakeover.takeoverStale, "wait --takeover-stale should set takeoverStale flag");
+  assert(
+    waitTakeover.dishId === "20260101T000000Z-bbbb",
+    "wait --takeover-stale <id> should resolve dishId from the trailing positional",
+  );
+
+  const integrateForce = parseArgs(["integrate", "--force", "20260101T000000Z-cccc"]);
+  assert(integrateForce.command === "integrate", "integrate --force should parse as integrate command");
+  assert(integrateForce.force, "integrate --force should set force flag");
+  assert(
+    integrateForce.dishId === "20260101T000000Z-cccc",
+    "integrate --force <id> should resolve dishId from the trailing positional",
+  );
+
+  for (const [command, argv] of [
+    ["probes", ["probes", "extra"]],
+    ["dishes", ["dishes", "extra"]],
+    ["status", ["status", "extra"]],
+  ] as const) {
+    let unexpectedThrew = false;
+    try {
+      parseArgs([...argv]);
+    } catch (err) {
+      unexpectedThrew = true;
+      assert(
+        err instanceof Error &&
+          err.message.includes(`cook ${command}: unexpected argument "extra"`),
+        `cook ${command} extra positional should throw unexpected argument, got ${String(err)}`,
+      );
+    }
+    assert(unexpectedThrew, `cook ${command} extra positional should throw`);
+  }
+
+  let emptyModelThrew = false;
+  try {
+    parseArgs(["spec", "--chef", ":fast=false"]);
+  } catch (err) {
+    emptyModelThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("Model id must not be empty"),
+      "empty --chef model id should throw, got " + String(err),
+    );
+  }
+  assert(emptyModelThrew, "empty --chef model id should throw");
+
+  let maxIterationsThrew = false;
+  try {
+    parseArgs(["spec", "--max-iterations", "0"]);
+  } catch (err) {
+    maxIterationsThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--max-iterations must be an integer >= 1"),
+      "invalid --max-iterations should throw, got " + String(err),
+    );
+  }
+  assert(maxIterationsThrew, "invalid --max-iterations should throw");
+
+  const briefRaw = parseArgs(["investigate", "--brief-file", "notes/brief.md"]);
+  assert(
+    briefRaw.briefFile === "notes/brief.md",
+    "parseArgs should keep --brief-file raw (resolved later against --cwd)",
+  );
+
+  const waitFileDir = mkdtempSync(join(tmpdir(), "cli-args-wait-file-"));
+  try {
+    writeFileSync(
+      join(waitFileDir, "cook.config.json"),
+      JSON.stringify({
+        kitchenDir: ".wait-kitchen",
+        testCommands: ["npm run lint"],
+        maxParallelSteps: 7,
+        sessionTtlDays: 3,
+        maxTransportRetries: 9,
+      }),
+    );
+    for (const command of ["wait", "integrate"] as const) {
+      const cfg = loadConfig([command, "--cwd", waitFileDir]);
+      assert(
+        cfg.kitchenDir === ".wait-kitchen",
+        `${command} should resolve kitchenDir from fileConfig`,
+      );
+      assert(
+        cfg.testCommands.join("|") === "npm run lint",
+        `${command} should resolve testCommands from fileConfig`,
+      );
+      assert(
+        cfg.maxParallelSteps === 7,
+        `${command} should resolve maxParallelSteps from fileConfig`,
+      );
+      assert(
+        cfg.sessionTtlDays === 3,
+        `${command} should resolve sessionTtlDays from fileConfig`,
+      );
+      assert(
+        cfg.maxTransportRetries === 9,
+        `${command} should resolve maxTransportRetries from fileConfig`,
+      );
+    }
+  } finally {
+    rmSync(waitFileDir, { recursive: true, force: true });
+  }
+
+  const emptyBriefDir2 = mkdtempSync(join(tmpdir(), "cli-args-brief-empty-"));
+  try {
+    writeFileSync(join(emptyBriefDir2, "brief.md"), "   \n");
+    process.env.CURSOR_API_KEY = "test-key";
+    let emptyBriefFileThrew = false;
+    try {
+      loadConfig(["investigate", "--brief-file", "brief.md", "--cwd", emptyBriefDir2]);
+    } catch (err) {
+      emptyBriefFileThrew = true;
+      assert(
+        err instanceof Error && err.message.includes("--brief-file is empty"),
+        "empty --brief-file should throw, got " + String(err),
+      );
+    }
+    assert(emptyBriefFileThrew, "empty --brief-file should throw");
+  } finally {
+    rmSync(emptyBriefDir2, { recursive: true, force: true });
+  }
+
+  const malformedDir = mkdtempSync(join(tmpdir(), "cli-args-malformed-help-"));
+  try {
+    writeFileSync(join(malformedDir, "cook.config.json"), "{ not json");
+    const helpCfg = loadConfig(["--help", "--cwd", malformedDir]);
+    assert(helpCfg.help, "--help should work even with a malformed config file");
+  } finally {
+    rmSync(malformedDir, { recursive: true, force: true });
+  }
 }
 
 runCliArgsSelfcheck();

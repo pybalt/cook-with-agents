@@ -5,7 +5,7 @@ import type { PlanStep } from "./types.js";
 const CURRENT_STEP_HEADING = /^##\s+Current Step\s*$/im;
 const NEXT_HEADING = /^##\s+/m;
 const BLOCK_HEADING = /^Step\s+(\d+)\s*:/i;
-const EXPLICIT_ID = /\(id:\s*([^\s)]+)\)/i;
+const EXPLICIT_ID = /\s*\(id:\s*([^\s)]+)\)\s*$/i;
 const FILES_LINE = /^Files:\s*.+/m;
 const ACCEPTANCE_HEADING = /^Acceptance [Cc]riteria:\s*$/m;
 const ACCEPTANCE_BULLET = /^\s*-\s+.+/m;

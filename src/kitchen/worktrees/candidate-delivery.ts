@@ -1,6 +1,7 @@
 import {
   commitChildCandidateRecovery,
   candidateRecoveryCommitMessage,
+  HARNESS_COMMIT_PREFIXES,
 } from "./child-commit.js";
 import {
   createProcessGitRunner,
@@ -9,10 +10,7 @@ import {
   type GitRunner,
 } from "./git-runner.js";
 
-export const HARNESS_COMMIT_PREFIXES = [
-  "child: sync before rebase",
-  "parent: sync before merge",
-] as const;
+export { HARNESS_COMMIT_PREFIXES };
 
 export function isHarnessCommitMessage(message: string): boolean {
   const trimmed = message.trim();
@@ -55,7 +53,11 @@ function listChangedPathsAgainstParent(
   parentBranch: string,
 ): string[] {
   const paths = new Set<string>();
-  const committed = runGitBestEffort(git, childPath, ["diff", "--name-only", parentBranch, "HEAD"]);
+  const committed = runGitBestEffort(git, childPath, [
+    "diff",
+    "--name-only",
+    `${parentBranch}...HEAD`,
+  ]);
   if (committed.exitCode === 0) {
     for (const line of committed.stdout.split("\n")) {
       if (line.length > 0) {
@@ -112,9 +114,7 @@ export function deliverChildCandidate(
   alreadyReconciled: boolean,
 ): CandidateClassifyResult {
   if (isWorktreeDirty(git, childPath)) {
-    if (!alreadyReconciled) {
-      commitChildCandidateRecovery(childPath, stepId, git);
-    }
+    commitChildCandidateRecovery(childPath, stepId, git);
   }
   return classifyChildCandidateAgainstParent(git, parentPath, parentBranch, childPath);
 }

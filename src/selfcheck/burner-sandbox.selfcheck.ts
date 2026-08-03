@@ -147,6 +147,7 @@ function runImportBoundarySelfcheck(): void {
 
 async function runSourceCheckoutPreservedSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-source-"));
+  try {
   const kitchenDir = ".kitchen-burner-source";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -185,12 +186,14 @@ async function runSourceCheckoutPreservedSelfcheck(git: GitRunner): Promise<void
   !existsSync(join(probeDirFromConfig(config, probe.probeId), "sandboxes", "preserve-source")),
     "sandbox must be destroyed after run",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runAngleFocalTestSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-angle-focal-"));
+  try {
   const kitchenDir = ".kitchen-burner-angle-focal";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -234,12 +237,14 @@ async function runAngleFocalTestSelfcheck(git: GitRunner): Promise<void> {
     !observedCommands.includes(configFocal),
     "config.testCommand must not be used when angle test differs",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runHarnessExitCodesSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-exit-"));
+  try {
   const kitchenDir = ".kitchen-burner-exit";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -303,12 +308,14 @@ async function runHarnessExitCodesSelfcheck(git: GitRunner): Promise<void> {
     Object.keys(recorded.regressionResults).length === 0,
     "regression results must be empty when focal fails",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runRegressionWhenFocalPassesSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-regression-"));
+  try {
   const kitchenDir = ".kitchen-burner-regression";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -355,12 +362,14 @@ async function runRegressionWhenFocalPassesSelfcheck(git: GitRunner): Promise<vo
   assert(regressionRuns === 1, "regression must run once when focal passes");
   const outcome = (probe.burnerOutcomes ?? []).find((entry) => entry.angleId === "regression-pass");
   assert(outcome?.regressionResults[regression] === 0, "regression exit must be recorded");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runForagerThrowSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-throw-"));
+  try {
   const kitchenDir = ".kitchen-burner-throw";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -389,12 +398,14 @@ async function runForagerThrowSelfcheck(git: GitRunner): Promise<void> {
     !existsSync(join(probeDirFromConfig(config, probe.probeId), "sandboxes", "forager-throw")),
     "sandbox must be destroyed after forager throw",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runEmptyDiffSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-empty-diff-"));
+  try {
   const kitchenDir = ".kitchen-burner-empty-diff";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -418,12 +429,14 @@ async function runEmptyDiffSelfcheck(git: GitRunner): Promise<void> {
   assert(existsSync(patchPath), "patch file must exist even when sandbox changed nothing");
   const patchBody = readFileSync(patchPath, "utf8");
   assert(patchBody === "", "patch must be empty string, not absent, when nothing changed");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runFocalTestThrowSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-focal-throw-"));
+  try {
   const kitchenDir = ".kitchen-burner-focal-throw";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -459,12 +472,14 @@ async function runFocalTestThrowSelfcheck(git: GitRunner): Promise<void> {
     !existsSync(join(probeDirFromConfig(config, probe.probeId), "sandboxes", "focal-throw")),
     "sandbox must be destroyed after focal test throw",
   );
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runReconcileOrphansSelfcheck(git: GitRunner): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cook-burner-orphan-"));
+  try {
   const kitchenDir = ".kitchen-burner-orphan";
   const sourceCheckout = join(root, "source");
   mkdirSync(sourceCheckout, { recursive: true });
@@ -489,8 +504,9 @@ async function runReconcileOrphansSelfcheck(git: GitRunner): Promise<void> {
 
   reconcileOrphanSandboxes(config, probe, makeHarnessPorts(git));
   assert(!existsSync(orphanPath), "orphan sandbox directory must be removed");
-
-  rmSync(root, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function runBurnerSandboxSelfcheck(): Promise<void> {
