@@ -50,8 +50,14 @@ export function isPathInsideDishSession(dishSessionDir: string, targetPath: stri
 }
 
 export function normalizeForCompare(path: string): string {
-  const resolved = resolve(path).replace(/\\/g, "/");
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  let resolved = resolve(path).replace(/\\/g, "/");
+  if (process.platform === "win32") {
+    if (resolved.startsWith("//?/")) {
+      resolved = resolved.slice(4);
+    }
+    resolved = resolved.toLowerCase();
+  }
+  return resolved;
 }
 
 export function worktreePathHoldingBranch(

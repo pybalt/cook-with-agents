@@ -225,10 +225,16 @@ function runBranchHolderSelfcheck(git: GitRunner): void {
       throw new Error("worktree-lifecycle selfcheck failed: expected WorktreeBranchHeldError");
     }
     assert(heldErr.branch === outsideBranch, "branch-held error should name the branch");
+    const porcelainListed = runGitOrThrow(git, sourceCheckout, ["worktree", "list", "--porcelain"]).stdout;
+    const holderFromGit = worktreePathHoldingBranch(porcelainListed, outsideBranch);
+    if (!holderFromGit) {
+      throw new Error("worktree-lifecycle selfcheck failed: git should report the external branch holder");
+    }
     assert(
-      normalizeForCompare(heldErr.holderPath) === normalizeForCompare(outsidePath),
+      normalizeForCompare(heldErr.holderPath) === normalizeForCompare(holderFromGit),
       "branch-held error should name the holding worktree",
     );
+    assert(existsSync(holderFromGit), "reported holder worktree path should exist");
 
     const adoptBranch = childBranchName(ctx.sessionId, "adopt");
     const squatPath = join(dishTreesRoot(dishSessionDir), "step-adopt-orphan");
