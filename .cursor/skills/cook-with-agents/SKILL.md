@@ -41,7 +41,7 @@ Cooking never runs in the user's original checkout — only in Dish worktrees un
 
 1. Launch cook via terminal (`node dist/cli.js` or `npm run cook --`) — never hand-simulate the loop
 2. Pick the mode from the table below; use `--dry-run` whenever the user says review/plan only
-3. Long or multi-line specs: write them to a `.md` file first, then pass via shell substitution (see "Launching")
+3. Long or multi-line specs: write them to a `.md` file first, then pass via `--spec-file <path>` (see "Launching")
 4. Launch in background; monitor via `cook status`, `cook wait`, or tail `run.log`; report dish id and PLAN path
 5. Never commit `CURSOR_API_KEY`, `cook.config.json`, or `.kitchen/`
 
@@ -55,7 +55,7 @@ Cooking never runs in the user's original checkout — only in Dish worktrees un
 
 | User intent | Command |
 |-------------|---------|
-| Full feature / refactor | `cook "<spec>" --cwd <repo> --test <cmd>` |
+| Full feature / refactor | `cook "<spec>" --cwd <repo> --test <cmd>` or `cook --spec-file spec.md --cwd <repo> --test <cmd>` |
 | Scope or plan only, no code changes | `cook "<spec>" --dry-run --cwd <repo>` |
 | Architecture review, no implementation | `--dry-run` + spec telling chef to write the review into PLAN.md |
 | Continue after crash / interruption | `cook --resume [dishId] --cwd <repo>` |
@@ -83,14 +83,13 @@ set CURSOR_API_KEY=...
 node dist/cli.js "Your spec" --cwd path\to\target-repo -H grok-4.5 -c composer-2.5:fast=false --test npm run typecheck --max-iterations 25
 ```
 
-Spec from file — preferred for anything longer than one sentence (bash / Git Bash):
+Spec from file — preferred for anything longer than one sentence:
 
-```bash
-export CURSOR_API_KEY=...
-cd path/to/cook-with-agents
-SPEC=$(cat MY_SPEC.md)
-node dist/cli.js "$SPEC" --cwd path/to/target-repo --test npm run typecheck
+```cmd
+node dist/cli.js --spec-file path\to\MY_SPEC.md --cwd path\to\target-repo --test npm run typecheck
 ```
+
+`--spec-file` reads the spec from a file (`.md` or plain text). Pass a positional spec or `--spec-file`, not both.
 
 Multi-course plating (repeatable `--test`, order preserved, fail-fast):
 

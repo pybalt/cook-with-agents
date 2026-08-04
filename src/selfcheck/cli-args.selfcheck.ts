@@ -365,6 +365,112 @@ function runCliArgsSelfcheck(): void {
     "--resume should capture session id",
   );
 
+  const specFileArg = parseArgs(["--spec-file", "my-spec.md"]);
+  assert(
+    specFileArg.specFile === "my-spec.md",
+    `--spec-file should set specFile, got ${JSON.stringify(specFileArg.specFile)}`,
+  );
+  assert(specFileArg.spec === "", "--spec-file should not populate inline spec");
+
+  const foragerShort = parseArgs(["-f", "composer-2.5"]);
+  assert(
+    foragerShort.forager?.id === "composer-2.5",
+    `-f should set forager model, got ${JSON.stringify(foragerShort.forager)}`,
+  );
+  assert(
+    foragerShort.specFile === undefined,
+    "-f should not set specFile (reserved for forager)",
+  );
+
+  let specFileMissingPathThrew = false;
+  try {
+    parseArgs(["--spec-file"]);
+  } catch (err) {
+    specFileMissingPathThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--spec-file requires a path"),
+      `missing --spec-file path should throw, got ${String(err)}`,
+    );
+  }
+  assert(specFileMissingPathThrew, "missing --spec-file path should throw");
+
+  const specFileLoadDir = mkdtempSync(join(tmpdir(), "cook-specfile-selfcheck-"));
+  try {
+    const specPath = join(specFileLoadDir, "test-spec.md");
+    writeFileSync(specPath, "# My Spec\nDo something cool\n");
+    process.env.CURSOR_API_KEY = "test-key";
+    const specFileCfg = loadConfig(["--spec-file", "test-spec.md", "--cwd", specFileLoadDir]);
+    assert(
+      specFileCfg.spec === "# My Spec\nDo something cool\n",
+      `--spec-file should read file content relative to --cwd, got ${JSON.stringify(specFileCfg.spec)}`,
+    );
+  } finally {
+    rmSync(specFileLoadDir, { recursive: true, force: true });
+  }
+
+  const missingSpecFileDir = mkdtempSync(join(tmpdir(), "cook-specfile-missing-"));
+  try {
+    process.env.CURSOR_API_KEY = "test-key";
+    let threw = false;
+    try {
+      loadConfig(["--spec-file", "nope.md", "--cwd", missingSpecFileDir]);
+    } catch (err) {
+      threw = true;
+      assert(
+        err instanceof Error && err.message.includes("--spec-file not found"),
+        `missing spec file should throw 'not found', got ${String(err)}`,
+      );
+    }
+    assert(threw, "missing spec file should throw");
+  } finally {
+    rmSync(missingSpecFileDir, { recursive: true, force: true });
+  }
+
+  const emptySpecFileDir = mkdtempSync(join(tmpdir(), "cook-specfile-empty-"));
+  try {
+    writeFileSync(join(emptySpecFileDir, "empty.md"), "   \n  \n  ");
+    process.env.CURSOR_API_KEY = "test-key";
+    let threw = false;
+    try {
+      loadConfig(["--spec-file", "empty.md", "--cwd", emptySpecFileDir]);
+    } catch (err) {
+      threw = true;
+      assert(
+        err instanceof Error && err.message.includes("--spec-file is empty"),
+        `empty spec file should throw 'is empty', got ${String(err)}`,
+      );
+    }
+    assert(threw, "empty spec file should throw");
+  } finally {
+    rmSync(emptySpecFileDir, { recursive: true, force: true });
+  }
+
+  const bothSpecSourcesDir = mkdtempSync(join(tmpdir(), "cook-specfile-both-"));
+  try {
+    writeFileSync(join(bothSpecSourcesDir, "spec.md"), "from file\n");
+    process.env.CURSOR_API_KEY = "test-key";
+    let bothThrew = false;
+    try {
+      loadConfig([
+        "inline spec",
+        "--spec-file",
+        "spec.md",
+        "--cwd",
+        bothSpecSourcesDir,
+      ]);
+    } catch (err) {
+      bothThrew = true;
+      assert(
+        err instanceof Error &&
+          err.message.includes("cook accepts a positional spec or --spec-file, not both"),
+        `inline spec plus --spec-file should throw, got ${String(err)}`,
+      );
+    }
+    assert(bothThrew, "inline spec plus --spec-file should throw");
+  } finally {
+    rmSync(bothSpecSourcesDir, { recursive: true, force: true });
+  }
+
   const dryRun = parseArgs(["--dry-run", "ignored spec"]);
   assert(dryRun.dryRun, "--dry-run should set dryRun flag");
   assert(dryRun.spec === "ignored spec", "--dry-run should not consume spec as flag");

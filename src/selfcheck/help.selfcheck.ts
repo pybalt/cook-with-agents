@@ -30,6 +30,9 @@ function runHelpSelfcheck(): void {
   assertContains(help, "cook integrate [dishId]", "usage integrate");
   assertContains(help, "--max-parallel-steps", "max parallel steps flag");
   assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
+  assertContains(help, "--spec-file", "spec-file flag");
+  assertNotContains(help, "-f, --spec-file", "spec-file must not reuse -f short flag");
+  assertContains(help, "cook --spec-file", "spec-file usage example");
   assertContains(help, "--dry-run", "dry-run flag");
   assertContains(help, "--dish", "status dish flag");
   assertContains(help, "--probe", "status probe flag");

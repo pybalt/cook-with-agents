@@ -198,6 +198,7 @@ function loadFileConfig(cwd: string): FileConfig {
 export function parseArgs(argv: string[]): {
   command: GrillCommand;
   spec: string;
+  specFile?: string;
   cwd: string;
   chef?: ModelConfig;
   cook?: ModelConfig;
@@ -219,6 +220,7 @@ export function parseArgs(argv: string[]): {
 } {
   let command: GrillCommand = "run";
   let spec = "";
+  let specFile: string | undefined;
   let cwd = process.cwd();
   let chef: ModelConfig | undefined;
   let cook: ModelConfig | undefined;
@@ -319,6 +321,14 @@ export function parseArgs(argv: string[]): {
       case "--force":
         force = true;
         break;
+      case "--spec-file": {
+        const value = argv[++i];
+        if (!value || value.startsWith("-")) {
+          throw new Error("--spec-file requires a path");
+        }
+        specFile = value;
+        break;
+      }
       case "--dry-run":
         dryRun = true;
         break;
@@ -370,6 +380,7 @@ export function parseArgs(argv: string[]): {
   return {
     command,
     spec,
+    specFile,
     cwd,
     chef,
     cook,
@@ -389,6 +400,31 @@ export function parseArgs(argv: string[]): {
     dryRun,
     help,
   };
+}
+
+export function resolveCookSpec(input: {
+  positionalSpec?: string;
+  specFile?: string;
+}): string {
+  const positional = input.positionalSpec?.trim() ?? "";
+  const specFile = input.specFile?.trim() ?? "";
+  if (positional && specFile) {
+    throw new Error("cook accepts a positional spec or --spec-file, not both");
+  }
+  if (!positional && !specFile) {
+    return "";
+  }
+  if (specFile) {
+    if (!existsSync(specFile)) {
+      throw new Error(`--spec-file not found: ${specFile}`);
+    }
+    const contents = readFileSync(specFile, "utf8");
+    if (!contents.trim()) {
+      throw new Error(`--spec-file is empty: ${specFile}`);
+    }
+    return contents;
+  }
+  return positional;
 }
 
 export function resolveInvestigateBrief(input: {
@@ -879,6 +915,15 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
   validateTestCommands(testCommands);
   const testCommand = testCommands[0]!;
   const provider = parseProviderId(fileConfig.provider);
+  const specFile =
+    parsed.specFile !== undefined ? resolve(parsed.cwd, parsed.specFile) : undefined;
+  const spec =
+    parsed.resume && !parsed.spec.trim() && !specFile
+      ? ""
+      : resolveCookSpec({
+          positionalSpec: parsed.spec,
+          specFile,
+        });
   const resolvedMaxParallelSteps = parseMaxParallelSteps(
     parsed.maxParallelSteps ?? fileConfig.maxParallelSteps,
     parsed.maxParallelSteps !== undefined ? "--max-parallel-steps" : "config",
@@ -932,7 +977,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     force: parsed.force,
     dryRun: parsed.dryRun,
     help: false,
-    spec: parsed.spec,
+    spec,
   };
 }
 
@@ -1001,6 +1046,7 @@ export function getHelpText(): string {
 
 Usage:
   cook "<spec>" [options]
+  cook --spec-file <path> [options]
   cook --resume [dishId] [options]
   cook dishes [options]
   cook status [options]
@@ -1012,6 +1058,9 @@ Usage:
   cook probes [options]
 
 Options:
+      --spec-file <path>                 Read the spec from a file (.md or plain text)
+                                         instead of passing it inline. Pass a positional
+                                         spec or --spec-file, not both.
   -H, --chef <id[:param=value]>          Planner/reviewer model (default: grok-4.5)
   -c, --cook <id[:param=value]>         Implementer/fixer model (default: composer-2.5:fast=false)
   -f, --forager <id[:param=value]>      Forager model for investigate (default: cook model)
@@ -1160,6 +1209,8 @@ Config file (optional): cook.config.json or .cook.config.json in --cwd
 
 Examples:
   cook "Add JWT auth middleware" -H grok-4.5 -c composer-2.5:fast=false
+  cook --spec-file my-spec.md --cwd ./my-app --test npm run typecheck
+  cook --spec-file features/auth.md -H grok-4.5
   cook "Scope the next step" --dry-run
   cook --resume
   cook --resume 20260101T000000Z-aaaa
