@@ -5,7 +5,19 @@ export {
   DagInvalidPlanError,
   DagUnknownDependencyError,
 } from "./types.js";
-export { parsePlanDag } from "./parse-plan-dag.js";
+export { parsePlanDag, STEP_ID_PATTERN } from "./parse-plan-dag.js";
+export {
+  computeCurrentStepScopeHash,
+  findCurrentStepScope,
+  listCurrentStepIds,
+  parseCurrentStepSection,
+  validateCurrentStepAgainstWave,
+} from "./parse-current-step.js";
+export type {
+  CurrentStepBlock,
+  CurrentStepSection,
+  CurrentStepValidation,
+} from "./parse-current-step.js";
 export {
   isStepCompleted,
   listReadySteps,

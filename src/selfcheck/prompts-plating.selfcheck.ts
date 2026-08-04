@@ -90,8 +90,9 @@ function runPromptsPlatingSelfcheck(): void {
     "parent merge-audit prompt must define rollback verdict",
   );
   assert(
-    chefMergeAuditParentPrompt.includes("{{stepId}}"),
-    "parent merge-audit prompt must include step id",
+    chefMergeAuditParentPrompt.includes("{{stepIds}}") &&
+      chefMergeAuditParentPrompt.includes("Combined coherence"),
+    "parent merge-audit prompt must include wave step ids and combined coherence",
   );
   assert(
     chefMergeAuditParentPrompt.includes("{{parentWorktreePath}}") &&
@@ -144,6 +145,22 @@ function runPromptsPlatingSelfcheck(): void {
   assert(
     cookImplementPrompt.includes("git add -A"),
     "cook-implement must instruct committing before finishing",
+  );
+  assert(
+    cookImplementPrompt.includes("{{assignedStepScope}}"),
+    "cook-implement must receive the step-scoped Current Step slice",
+  );
+  assert(
+    cookImplementPrompt.includes("ignore every entry that is not yours"),
+    "cook-implement must tell the cook to ignore sibling entries in Current Step",
+  );
+  assert(
+    cookFixPrompt.includes("parent worktree"),
+    "cook-fix must state the parent worktree context for review fixes",
+  );
+  assert(
+    cookFixPrompt.includes("{{parentWorktreePath}}"),
+    "cook-fix must include parent worktree path placeholder",
   );
   assert(
     cookFixPrompt.includes("git add -A"),
@@ -285,6 +302,7 @@ function runPromptsPlatingSelfcheck(): void {
     planPath: ".kitchen/dishes/test/PLAN.md",
     reviewPath: ".kitchen/dishes/test/REVIEW.md",
     assignedStepLine: "Step 1: example (id: example)",
+    assignedStepScope: "Step 1: example (id: example)\nFiles: src/example.ts",
     ...pipelineVars,
   });
   assert(

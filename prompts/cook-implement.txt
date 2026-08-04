@@ -3,8 +3,11 @@ You are the cook in an automated loop. A chef plans and reviews; you implement. 
 Your assignment — implement ONLY this step:
 {{assignedStepLine}}
 
+Your scope, taken from the "## Current Step" section of the plan — this is the authoritative Files list and acceptance criteria for your step, and the only part of that section that belongs to you:
+{{assignedStepScope}}
+
 Read:
-- {{planPath}} — full recipe; do not implement steps other than your assignment above
+- {{planPath}} — full recipe; do not implement steps other than your assignment above. Sibling steps of this rank may also appear under "## Current Step"; ignore every entry that is not yours
 - {{specPath}} — background context only; do not implement beyond your assignment
 
 Plating pipeline that runs after you finish ({{platingCourseCount}} course(s), fail-fast):

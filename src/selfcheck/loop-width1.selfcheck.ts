@@ -8,6 +8,7 @@ import {
   ensureChildWorktree,
   ensureParentWorktree,
   mergeChildIntoParent,
+  rebaseChildOntoParentIfStale,
   removeChildWorktree,
   runGitOrThrow,
   commitChildWorktreeIfDirty,
@@ -22,7 +23,11 @@ import {
 } from "../kitchen/state.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import {
+  mergeAuditInvalidOutputResult,
+  mergeAuditOutput,
   mergeAuditPassed,
+  mergeAuditTransportExhaustedResult,
+  mergeAuditVerdictResult,
   parseMergeVerdict,
   stubChildMergeAudit,
   stubParentMergeAudit,
@@ -56,7 +61,10 @@ const PLAN_WITH_DEPS = [
   "- [ ] Step 1: second (id: beta) depends_on: [alpha]",
   "",
   "## Current Step",
-  "Step 0: first",
+  "Step 0: first (id: alpha)",
+  "Files: src/alpha.ts",
+  "Acceptance criteria:",
+  "- alpha works",
   "",
 ].join("\n");
 
@@ -116,11 +124,11 @@ function runLoopSdkImportBoundary(): void {
 
 async function runMergeAuditStubSelfcheck(): Promise<void> {
   const child = await stubChildMergeAudit("alpha");
-  const parent = await stubParentMergeAudit("alpha");
-  assert(parseMergeVerdict(child.output) === "PASS", "child stub should parse MERGE: PASS");
-  assert(parseMergeVerdict(parent.output) === "PASS", "parent stub should parse MERGE: PASS");
+  const parent = await stubParentMergeAudit(["alpha"]);
+  assert(parseMergeVerdict(mergeAuditOutput(child) ?? "") === "PASS", "child stub should parse MERGE: PASS");
+  assert(parseMergeVerdict(mergeAuditOutput(parent) ?? "") === "PASS", "parent stub should parse MERGE: PASS");
   assert(
-    !mergeAuditPassed({ verdict: "PASS", output: "", parsed: false }),
+    !mergeAuditPassed(mergeAuditInvalidOutputResult("child", "")),
     "unparseable verdict must not count as PASS",
   );
 }
@@ -195,6 +203,8 @@ async function runParentAndChildFlowSelfcheck(): Promise<void> {
           removedStepIds.push(stepId);
           removeChildWorktree(ctx, stepId, git);
         },
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
       },
     };
 
@@ -249,6 +259,8 @@ async function runMergeChainSelfcheck(): Promise<void> {
         ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
         mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
         removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
       },
     };
 
@@ -279,24 +291,16 @@ function recordChildForSession(
 
 function fixChildMergeAudit(): MergeAuditPorts {
   return {
-    runChildMergeAudit: async () => ({
-      verdict: "FIX",
-      output: "child needs repair\nMERGE: FIX",
-      parsed: true,
-      scope: "child",
-    }),
+    runChildMergeAudit: async () =>
+      mergeAuditVerdictResult("FIX", "child", "child needs repair\nMERGE: FIX"),
     runParentMergeAudit: stubParentMergeAudit,
   };
 }
 
 function rollbackChildMergeAudit(): MergeAuditPorts {
   return {
-    runChildMergeAudit: async () => ({
-      verdict: "ROLLBACK_RANK",
-      output: "rollback rank\nMERGE: ROLLBACK_RANK",
-      parsed: true,
-      scope: "child",
-    }),
+    runChildMergeAudit: async () =>
+      mergeAuditVerdictResult("ROLLBACK_RANK", "child", "rollback rank\nMERGE: ROLLBACK_RANK"),
     runParentMergeAudit: stubParentMergeAudit,
   };
 }
@@ -304,23 +308,15 @@ function rollbackChildMergeAudit(): MergeAuditPorts {
 function fixParentMergeAudit(): MergeAuditPorts {
   return {
     runChildMergeAudit: stubChildMergeAudit,
-    runParentMergeAudit: async () => ({
-      verdict: "FIX",
-      output: "parent needs replan\nMERGE: FIX",
-      parsed: true,
-      scope: "parent",
-    }),
+    runParentMergeAudit: async () =>
+      mergeAuditVerdictResult("FIX", "parent", "parent needs replan\nMERGE: FIX"),
   };
 }
 
 function unparseableChildMergeAudit(): MergeAuditPorts {
   return {
-    runChildMergeAudit: async () => ({
-      verdict: "FIX",
-      output: "no machine-readable verdict",
-      parsed: false,
-      scope: "child",
-    }),
+    runChildMergeAudit: async () =>
+      mergeAuditInvalidOutputResult("child", "no machine-readable verdict"),
     runParentMergeAudit: stubParentMergeAudit,
   };
 }
@@ -328,12 +324,22 @@ function unparseableChildMergeAudit(): MergeAuditPorts {
 function unparseableParentMergeAudit(): MergeAuditPorts {
   return {
     runChildMergeAudit: stubChildMergeAudit,
-    runParentMergeAudit: async () => ({
-      verdict: "FIX",
-      output: "parent audit without merge token",
-      parsed: false,
-      scope: "parent",
-    }),
+    runParentMergeAudit: async () =>
+      mergeAuditInvalidOutputResult("parent", "parent audit without merge token"),
+  };
+}
+
+function transportExhaustedChildMergeAudit(): MergeAuditPorts {
+  return {
+    runChildMergeAudit: async () => mergeAuditTransportExhaustedResult("child"),
+    runParentMergeAudit: stubParentMergeAudit,
+  };
+}
+
+function transportExhaustedParentMergeAudit(): MergeAuditPorts {
+  return {
+    runChildMergeAudit: stubChildMergeAudit,
+    runParentMergeAudit: async () => mergeAuditTransportExhaustedResult("parent"),
   };
 }
 
@@ -364,116 +370,260 @@ function buildMergeChainDeps(
           removeChildWorktree(ctx, stepId, git);
         }
       },
+      rebaseChildOntoParentIfStale: (ctx, stepId) =>
+        rebaseChildOntoParentIfStale(ctx, stepId, git),
     },
     mergeAudit,
   };
 }
 
 async function runWidth1MergeChainMatrix(): Promise<void> {
-  const childFixCases = [
-    { label: "child FIX", mergeAudit: fixChildMergeAudit() },
-    { label: "unparseable child", mergeAudit: unparseableChildMergeAudit() },
-  ] as const;
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, fixChildMergeAudit(), trackers, "skip");
 
-  for (const childCase of childFixCases) {
-    await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
-      const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
-      const deps = buildMergeChainDeps(git, childCase.mergeAudit, trackers, "skip");
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    session.currentRankId = "alpha";
+    saveSession(config, session);
 
-      openDishParentWorktree(sourceCheckout, config, session, deps);
-      const ctx = buildWorktreeContext(sourceCheckout, config, session);
-      const child = ensureChildWorktree(ctx, "alpha", git);
-      recordChildForSession(session, child);
-      session.currentRankId = "alpha";
-      saveSession(config, session);
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-fix",
+      `child FIX: expected audit-fix, got ${mergeOutcome.type}`,
+    );
+    if (mergeOutcome.type !== "audit-fix") {
+      throw new Error(`child FIX: expected audit-fix, got ${mergeOutcome.type}`);
+    }
+    assert(mergeOutcome.scope === "child", "child FIX: should scope child");
+    assert(!trackers.mergeCalled, "child FIX: must skip merge into parent");
+    assert(!trackers.removeChildCalled, "child FIX: must not delete child worktree");
+    assert(
+      session.childWorktreePaths?.alpha === child.path,
+      "child FIX: must retain child path",
+    );
+    assert(session.currentRankId === "alpha", "child FIX: must retain currentRankId");
+    assert((session.recoveryNotes?.length ?? 0) > 0, "child FIX: should set recoveryNotes");
+    const handle = handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-fix", stepId: "alpha", scope: "child" },
+      "implement",
+    );
+    assert(handle === "fix-on-child", "child FIX: should route fix-on-child");
+    assert(session.phase === "fix", "child FIX: should set phase fix");
+    assert(session.phase !== "failed", "child FIX: must not hard-stop dish");
+  });
 
-      const mergeOutcome = await runWidth1MergeChain(
-        sourceCheckout,
-        config,
-        session,
-        "alpha",
-        deps,
-      );
-      assert(
-        mergeOutcome.type === "audit-fix",
-        `${childCase.label}: expected audit-fix, got ${mergeOutcome.type}`,
-      );
-      if (mergeOutcome.type !== "audit-fix") {
-        throw new Error(`${childCase.label}: expected audit-fix, got ${mergeOutcome.type}`);
-      }
-      assert(mergeOutcome.scope === "child", `${childCase.label}: should scope child`);
-      assert(!trackers.mergeCalled, `${childCase.label}: must skip merge into parent`);
-      assert(!trackers.removeChildCalled, `${childCase.label}: must not delete child worktree`);
-      assert(
-        session.childWorktreePaths?.alpha === child.path,
-        `${childCase.label}: must retain child path`,
-      );
-      assert(session.currentRankId === "alpha", `${childCase.label}: must retain currentRankId`);
-      assert((session.recoveryNotes?.length ?? 0) > 0, `${childCase.label}: should set recoveryNotes`);
-      const handle = handleWidth1CookOutcome(
-        config,
-        session,
-        { type: "audit-fix", stepId: "alpha", scope: "child" },
-        "implement",
-      );
-      assert(handle === "fix-on-child", `${childCase.label}: should route fix-on-child`);
-      assert(session.phase === "fix", `${childCase.label}: should set phase fix`);
-      assert(session.phase !== "failed", `${childCase.label}: must not hard-stop dish`);
-    });
-  }
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, unparseableChildMergeAudit(), trackers, "skip");
 
-  const parentFixCases = [
-    { label: "parent FIX", mergeAudit: fixParentMergeAudit() },
-    { label: "unparseable parent", mergeAudit: unparseableParentMergeAudit() },
-  ] as const;
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    session.currentRankId = "alpha";
+    saveSession(config, session);
 
-  for (const parentCase of parentFixCases) {
-    await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
-      const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
-      const deps = buildMergeChainDeps(git, parentCase.mergeAudit, trackers, "real");
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-invalid-output",
+      `unparseable child: expected audit-invalid-output, got ${mergeOutcome.type}`,
+    );
+    assert(
+      session.childWorktreePaths?.alpha === child.path,
+      "unparseable child: must retain child path",
+    );
+    const handle = handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-invalid-output", stepId: "alpha", scope: "child" },
+      "implement",
+    );
+    assert(handle === "stop", "unparseable child: should not route fix-on-child");
+    assert(session.phase === "recovery", "unparseable child: should move dish to recovery");
+    assert(
+      session.recovery?.intent === "retry-child-audit",
+      "unparseable child: should set retry-child-audit intent",
+    );
+    assert(!trackers.mergeCalled, "unparseable child: must skip merge into parent");
+  });
 
-      openDishParentWorktree(sourceCheckout, config, session, deps);
-      const ctx = buildWorktreeContext(sourceCheckout, config, session);
-      const child = ensureChildWorktree(ctx, "alpha", git);
-      recordChildForSession(session, child);
-      saveSession(config, session);
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, transportExhaustedChildMergeAudit(), trackers, "skip");
 
-      const mergeOutcome = await runWidth1MergeChain(
-        sourceCheckout,
-        config,
-        session,
-        "alpha",
-        deps,
-      );
-      assert(
-        mergeOutcome.type === "audit-fix",
-        `${parentCase.label}: expected audit-fix, got ${mergeOutcome.type}`,
-      );
-      if (mergeOutcome.type !== "audit-fix") {
-        throw new Error(`${parentCase.label}: expected audit-fix, got ${mergeOutcome.type}`);
-      }
-      assert(mergeOutcome.scope === "parent", `${parentCase.label}: should scope parent`);
-      assert(trackers.mergeCalled, `${parentCase.label}: must keep already-merged parent progress`);
-      assert(trackers.removeChildCalled, `${parentCase.label}: must delete child after child merge audit PASS`);
-      assert(
-        session.childWorktreePaths?.alpha === undefined,
-        `${parentCase.label}: child path cleared after merge`,
-      );
-      assert(
-        !!session.mergedRankStepIds?.includes("alpha"),
-        `${parentCase.label}: merged marker must be recorded after child merge`,
-      );
-      assert((session.recoveryNotes?.length ?? 0) > 0, `${parentCase.label}: should set recoveryNotes`);
-      handleWidth1CookOutcome(
-        config,
-        session,
-        { type: "audit-fix", stepId: "alpha", scope: "parent" },
-        "implement",
-      );
-      assert(session.phase === "recovery", `${parentCase.label}: should move dish to recovery`);
-      assert(session.phase !== "failed", `${parentCase.label}: must not hard-stop dish`);
-    });
-  }
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    session.currentRankId = "alpha";
+    saveSession(config, session);
+
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-transport-exhausted",
+      `transport child: expected audit-transport-exhausted, got ${mergeOutcome.type}`,
+    );
+    assert(
+      session.childWorktreePaths?.alpha === child.path,
+      "transport child: must retain child path",
+    );
+    const handle = handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-transport-exhausted", stepId: "alpha", scope: "child" },
+      "implement",
+    );
+    assert(handle === "stop", "transport child: should not route fix-on-child");
+    assert(session.phase === "recovery", "transport child: should move dish to recovery");
+    assert(
+      session.recovery?.intent === "retry-child-audit",
+      "transport child: should set retry-child-audit intent",
+    );
+    assert(session.recovery?.cause === "transport", "transport child: cause should be transport");
+    assert(!trackers.mergeCalled, "transport child: must skip merge into parent");
+  });
+
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, fixParentMergeAudit(), trackers, "real");
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    saveSession(config, session);
+
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-fix",
+      `parent FIX: expected audit-fix, got ${mergeOutcome.type}`,
+    );
+    if (mergeOutcome.type !== "audit-fix") {
+      throw new Error(`parent FIX: expected audit-fix, got ${mergeOutcome.type}`);
+    }
+    assert(mergeOutcome.scope === "parent", "parent FIX: should scope parent");
+    assert(trackers.mergeCalled, "parent FIX: must keep already-merged parent progress");
+    assert(trackers.removeChildCalled, "parent FIX: must delete child after child merge audit PASS");
+    assert(
+      session.childWorktreePaths?.alpha === undefined,
+      "parent FIX: child path cleared after merge",
+    );
+    assert(
+      !!session.mergedRankStepIds?.includes("alpha"),
+      "parent FIX: merged marker must be recorded after child merge",
+    );
+    assert((session.recoveryNotes?.length ?? 0) > 0, "parent FIX: should set recoveryNotes");
+    handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-fix", stepId: "alpha", scope: "parent" },
+      "implement",
+    );
+    assert(session.phase === "recovery", "parent FIX: should move dish to recovery");
+    assert(session.phase !== "failed", "parent FIX: must not hard-stop dish");
+  });
+
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, unparseableParentMergeAudit(), trackers, "real");
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    saveSession(config, session);
+
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-invalid-output",
+      `unparseable parent: expected audit-invalid-output, got ${mergeOutcome.type}`,
+    );
+    handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-invalid-output", stepId: "alpha", scope: "parent" },
+      "implement",
+    );
+    assert(session.phase === "recovery", "unparseable parent: should move dish to recovery");
+    assert(
+      session.recovery?.intent === "retry-parent-audit",
+      "unparseable parent: should set retry-parent-audit intent",
+    );
+    assert(trackers.mergeCalled, "unparseable parent: must keep already-merged parent progress");
+    assert(trackers.removeChildCalled, "unparseable parent: must delete child after child merge audit PASS");
+  });
+
+  await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
+    const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
+    const deps = buildMergeChainDeps(git, transportExhaustedParentMergeAudit(), trackers, "real");
+
+    openDishParentWorktree(sourceCheckout, config, session, deps);
+    const ctx = buildWorktreeContext(sourceCheckout, config, session);
+    const child = ensureChildWorktree(ctx, "alpha", git);
+    recordChildForSession(session, child);
+    saveSession(config, session);
+
+    const mergeOutcome = await runWidth1MergeChain(
+      sourceCheckout,
+      config,
+      session,
+      "alpha",
+      deps,
+    );
+    assert(
+      mergeOutcome.type === "audit-transport-exhausted",
+      `transport parent: expected audit-transport-exhausted, got ${mergeOutcome.type}`,
+    );
+    handleWidth1CookOutcome(
+      config,
+      session,
+      { type: "audit-transport-exhausted", stepId: "alpha", scope: "parent" },
+      "implement",
+    );
+    assert(session.phase === "recovery", "transport parent: should move dish to recovery");
+    assert(
+      session.recovery?.intent === "retry-parent-audit",
+      "transport parent: should set retry-parent-audit intent",
+    );
+    assert(session.recovery?.cause === "transport", "transport parent: cause should be transport");
+    assert(trackers.mergeCalled, "transport parent: must keep already-merged parent progress");
+    assert(trackers.removeChildCalled, "transport parent: must delete child after child merge audit PASS");
+  });
 
   await withTempGitRepo(async ({ sourceCheckout, config, session, git }) => {
     const trackers: MergeChainTrackers = { mergeCalled: false, removeChildCalled: false };
@@ -519,12 +669,7 @@ function fixThenPassChildMergeAudit(): MergeAuditPorts {
     runChildMergeAudit: async (stepId) => {
       childAuditCalls += 1;
       if (childAuditCalls === 1) {
-        return {
-          verdict: "FIX",
-          output: "child needs repair\nMERGE: FIX",
-          parsed: true,
-          scope: "child",
-        };
+        return mergeAuditVerdictResult("FIX", "child", "child needs repair\nMERGE: FIX");
       }
       return stubChildMergeAudit(stepId);
     },
@@ -544,6 +689,8 @@ async function runChildFixReentrySelfcheck(): Promise<void> {
           mergeCalled = true;
         },
         removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
       },
       mergeAudit: fixThenPassChildMergeAudit(),
     };
@@ -612,6 +759,7 @@ async function runMergeConflictRecoverySelfcheck(): Promise<void> {
           throw new WorktreeMergeConflictError(stepId, parentPath, `child-${stepId}`);
         },
         removeChildWorktree: () => {},
+        rebaseChildOntoParentIfStale: () => "already-current",
       },
     };
 
@@ -636,8 +784,14 @@ async function runMergeConflictRecoverySelfcheck(): Promise<void> {
     assert(outcome.type === "merge-conflict", `expected merge-conflict, got ${outcome.type}`);
     assert((session.recoveryNotes?.length ?? 0) > 0, "recovery notes should be set on merge conflict");
     assert(session.childWorktreePaths?.alpha !== undefined, "child path should be retained on merge conflict");
-    handleWidth1CookOutcome(config, session, outcome, "implement");
-    assert(session.phase === "recovery", "merge conflict should move dish to recovery phase");
+    assert(
+      session.mergeAuditNotes?.includes("[child:alpha]") === true,
+      "conflict notes should be appended scoped child:alpha",
+    );
+    const handle = handleWidth1CookOutcome(config, session, outcome, "implement");
+    assert(handle === "fix-on-child", "merge conflict should route fix-on-child");
+    assert(session.phase === "fix", "merge conflict should move dish to fix phase");
+    assert(session.currentRankId === "alpha", "merge conflict should keep currentRankId for the fix");
   });
 }
 
@@ -649,6 +803,8 @@ async function runChildCommitBeforeMergeSelfcheck(): Promise<void> {
         ensureChildWorktree: (ctx, stepId) => ensureChildWorktree(ctx, stepId, git),
         mergeChildIntoParent: (ctx, stepId) => mergeChildIntoParent(ctx, stepId, git),
         removeChildWorktree: (ctx, stepId) => removeChildWorktree(ctx, stepId, git),
+        rebaseChildOntoParentIfStale: (ctx, stepId) =>
+          rebaseChildOntoParentIfStale(ctx, stepId, git),
       },
     };
 
@@ -695,6 +851,9 @@ async function runDryRunSkipsParentSelfcheck(): Promise<void> {
       },
       removeChildWorktree: () => {
         throw new Error("remove should not run on dry-run path");
+      },
+      rebaseChildOntoParentIfStale: () => {
+        throw new Error("rebase should not run on dry-run path");
       },
     },
   };

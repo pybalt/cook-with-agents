@@ -1,4 +1,5 @@
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -10,8 +11,16 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { parsePlanDag } from "../dag/index.js";
-import type { GrillConfig, SessionState, Verdict } from "../types/types.js";
+import type { GrillConfig, ImmutableRunGates, RecoveryState, SessionState, Verdict } from "../types/types.js";
+import { isValidPlatingCheckpoint } from "../plating/plating-checkpoint.js";
 import { redactSecrets, serializeSessionState } from "./secrets.js";
+import { writeFileAtomic } from "./service-summary.js";
+import {
+  createProcessGitRunner,
+  dishTreesRoot,
+  normalizeForCompare,
+  runGitBestEffort,
+} from "./worktrees/index.js";
 
 const CURRENT_POINTER = "CURRENT";
 const DISHES_DIR = "dishes";
@@ -115,7 +124,7 @@ export function readCurrentSessionId(config: GrillConfig): string | null {
 export function writeCurrentSessionId(config: GrillConfig, sessionId: string): void {
   assertSafeSessionId(sessionId);
   ensureHarnessDir(config);
-  writeFileSync(currentPointerPath(config), `${sessionId}\n`);
+  writeFileAtomic(currentPointerPath(config), `${sessionId}\n`);
 }
 
 export function pathFor(config: GrillConfig, sessionId: string, name: string): string {
@@ -131,6 +140,43 @@ export function harnessRelativePath(
   name: string,
 ): string {
   return `${config.kitchenDir}/${DISHES_DIR}/${sessionId}/${name}`;
+}
+
+export function harnessArtifactPath(
+  config: GrillConfig,
+  sessionId: string,
+  name: string,
+): string {
+  return pathFor(config, sessionId, name);
+}
+
+export function planAllStepsDone(planMarkdown: string): boolean {
+  try {
+    const steps = parsePlanDag(planMarkdown);
+    return steps.length > 0 && steps.every((step) => step.done);
+  } catch {
+    return false;
+  }
+}
+
+export function sessionHasAcceptedRankWork(session: SessionState): boolean {
+  if (session.lastVerdict === "PASS" && session.lastTestExitCode === 0) {
+    return true;
+  }
+  if ((session.mergedRankStepIds?.length ?? 0) > 0) {
+    return true;
+  }
+  if ((session.cookedRankStepIds?.length ?? 0) > 0) {
+    return true;
+  }
+  return false;
+}
+
+export function clearExecutorAgentIds(session: SessionState): void {
+  forgetParentExecutorAgentId(session);
+  if (session.executorAgentIds !== undefined) {
+    delete session.executorAgentIds;
+  }
 }
 
 function newSessionId(): string {
@@ -166,12 +212,15 @@ export function listSessionSummaries(config: GrillConfig): SessionSummary[] {
     let serviceSummaryPath: string | undefined;
     let currentRankId: string | undefined;
     if (existsSync(sessionPath)) {
-      const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
-      phase = state.phase;
-      lastVerdict = state.lastVerdict;
-      parentWorktreePath = state.parentWorktreePath;
-      serviceSummaryPath = state.serviceSummaryPath;
-      currentRankId = state.currentRankId;
+      try {
+        const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
+        phase = state.phase;
+        lastVerdict = state.lastVerdict;
+        parentWorktreePath = state.parentWorktreePath;
+        serviceSummaryPath = state.serviceSummaryPath;
+        currentRankId = state.currentRankId;
+      } catch {
+      }
     }
     return {
       id: entry.id,
@@ -216,6 +265,170 @@ export function listSessions(config: GrillConfig): SessionEntry[] {
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
 }
 
+export interface SourceCheckoutBirthIdentity {
+  branch: string;
+  gitCommonDir: string;
+  baseCommit: string;
+}
+
+type SessionWithBirth = SessionState & {
+  sourceCheckoutBirth?: SourceCheckoutBirthIdentity;
+};
+
+function normalizeIdentityPath(path: string): string {
+  return resolve(path).replace(/\\/g, "/").toLowerCase();
+}
+
+export function recordSourceCheckoutBirth(
+  session: SessionState,
+  sourceCheckout: string,
+  git: ReturnType<typeof createProcessGitRunner> = createProcessGitRunner(),
+): void {
+  const cwd = resolve(sourceCheckout);
+  const branchResult = runGitBestEffort(git, cwd, ["symbolic-ref", "--short", "HEAD"]);
+  const branch = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "HEAD";
+  const commonDirStdout = runGitBestEffort(git, cwd, ["rev-parse", "--git-common-dir"]).stdout.trim();
+  const gitCommonDir = resolve(cwd, commonDirStdout);
+  const baseCommit = runGitBestEffort(git, cwd, ["rev-parse", "HEAD"]).stdout.trim();
+  (session as SessionWithBirth).sourceCheckoutBirth = {
+    branch,
+    gitCommonDir,
+    baseCommit,
+  };
+}
+
+export function verifySourceCheckoutBirth(
+  session: SessionState,
+  sourceCheckout: string,
+  git: ReturnType<typeof createProcessGitRunner> = createProcessGitRunner(),
+): string | null {
+  const birth = (session as SessionWithBirth).sourceCheckoutBirth;
+  if (!birth) {
+    return null;
+  }
+  const cwd = resolve(sourceCheckout);
+  const commonDirResult = runGitBestEffort(git, cwd, ["rev-parse", "--git-common-dir"]);
+  if (commonDirResult.exitCode !== 0) {
+    return commonDirResult.stderr.trim() || "git rev-parse --git-common-dir failed";
+  }
+  const currentCommonDir = resolve(cwd, commonDirResult.stdout.trim());
+  if (normalizeIdentityPath(birth.gitCommonDir) !== normalizeIdentityPath(currentCommonDir)) {
+    return "Source checkout git common directory changed since dish opened — integrate refused";
+  }
+  const branchResult = runGitBestEffort(git, cwd, ["symbolic-ref", "--short", "HEAD"]);
+  const currentBranch = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "HEAD";
+  if (birth.branch !== currentBranch) {
+    return `Source checkout branch changed from "${birth.branch}" to "${currentBranch}" since dish opened — integrate refused`;
+  }
+  return null;
+}
+
+function sessionHasLiveWorktrees(config: GrillConfig, session: SessionState): boolean {
+  const paths = [
+    session.parentWorktreePath,
+    ...Object.values(session.childWorktreePaths ?? {}),
+  ].filter((path): path is string => !!path);
+  if (paths.length === 0) {
+    return false;
+  }
+
+  const git = createProcessGitRunner();
+  const listed = runGitBestEffort(git, config.cwd, ["worktree", "list", "--porcelain"]);
+  if (listed.exitCode !== 0) {
+    return paths.some((path) => existsSync(resolve(path)));
+  }
+
+  for (const path of paths) {
+    const resolved = resolve(path);
+    if (!existsSync(resolved)) {
+      continue;
+    }
+    const resolvedCompare = normalizeForCompare(resolved);
+    for (const line of listed.stdout.split(/\r?\n/)) {
+      if (!line.startsWith("worktree ")) {
+        continue;
+      }
+      const listedPath = resolve(line.slice("worktree ".length).trim());
+      if (normalizeForCompare(listedPath) === resolvedCompare) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function sessionHasDirtyWorktree(session: SessionState): boolean {
+  const parentPath = session.parentWorktreePath;
+  if (!parentPath || !existsSync(parentPath)) {
+    return false;
+  }
+  const git = createProcessGitRunner();
+  const status = runGitBestEffort(git, parentPath, ["status", "--porcelain"]);
+  if (status.exitCode !== 0) {
+    return true;
+  }
+  return status.stdout.trim() !== "";
+}
+
+function sessionIsTerminal(session: SessionState | null): boolean {
+  return session?.phase === "done" || session?.phase === "failed";
+}
+
+function sessionIsPrunable(config: GrillConfig, entry: SessionEntry): boolean {
+  const session = loadSessionById(config, entry.id);
+  if (!session) {
+    return true;
+  }
+  if (!sessionIsTerminal(session)) {
+    return false;
+  }
+  if (sessionHasLiveWorktrees(config, session)) {
+    return false;
+  }
+  if (sessionHasDirtyWorktree(session)) {
+    return false;
+  }
+  return true;
+}
+
+function removeSessionGitArtifacts(config: GrillConfig, sessionId: string, sessionPath: string): void {
+  const git = createProcessGitRunner();
+  const treesRoot = resolve(dishTreesRoot(sessionPath));
+  try {
+    const listed = runGitBestEffort(git, config.cwd, ["worktree", "list", "--porcelain"]);
+    if (listed.exitCode === 0) {
+      const paths = listed.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => resolve(line.slice("worktree ".length).trim()))
+        .filter((path) => path === treesRoot || path.startsWith(`${treesRoot}${sep}`));
+      for (const path of paths) {
+        try {
+          runGitBestEffort(git, config.cwd, ["worktree", "remove", "--force", path]);
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  try {
+    const listed = runGitBestEffort(git, config.cwd, ["branch", "--list", `dish/${sessionId}/*`]);
+    if (listed.exitCode === 0) {
+      const names = listed.stdout
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\*?\s*/, "").trim())
+        .filter(Boolean);
+      for (const name of names) {
+        try {
+          runGitBestEffort(git, config.cwd, ["branch", "-D", name]);
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+}
+
 export function pruneSessions(
   config: GrillConfig,
   protectId?: string | null,
@@ -238,16 +451,19 @@ export function pruneSessions(
   for (const entry of listSessions(config)) {
     if (isProtected(entry.id)) continue;
     if (now - entry.mtimeMs <= ttlMs) continue;
+    if (!sessionIsPrunable(config, entry)) continue;
     assertPathInsideRoot(root, entry.path);
+    removeSessionGitArtifacts(config, entry.id, entry.path);
     rmSync(entry.path, { recursive: true, force: true });
     deleted.push(entry.id);
   }
 
   let remaining = listSessions(config);
   while (remaining.length > config.maxSessions) {
-    const victim = remaining.find((s) => !isProtected(s.id));
+    const victim = remaining.find((s) => !isProtected(s.id) && sessionIsPrunable(config, s));
     if (!victim) break;
     assertPathInsideRoot(root, victim.path);
+    removeSessionGitArtifacts(config, victim.id, victim.path);
     rmSync(victim.path, { recursive: true, force: true });
     deleted.push(victim.id);
     remaining = listSessions(config);
@@ -265,7 +481,30 @@ export function loadSessionById(config: GrillConfig, sessionId: string): Session
   assertSafeSessionId(sessionId);
   const sessionPath = pathFor(config, sessionId, "session.json");
   if (!existsSync(sessionPath)) return null;
-  const state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState;
+  let state: SessionState & {
+    executorAgentId?: string;
+  };
+  try {
+    state = JSON.parse(readFileSync(sessionPath, "utf8")) as SessionState & {
+      executorAgentId?: string;
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log(config, null, `session.json for dish ${sessionId} is corrupt (${detail}) — cannot load`);
+    return null;
+  }
+  if (state.executorAgentId !== undefined) {
+    delete state.executorAgentId;
+  }
+  if (state.platingCheckpoint !== undefined && !isValidPlatingCheckpoint(state.platingCheckpoint)) {
+    delete state.platingCheckpoint;
+  }
+  if (
+    state.currentStepScopeHash !== undefined &&
+    (typeof state.currentStepScopeHash !== "string" || !state.currentStepScopeHash)
+  ) {
+    delete state.currentStepScopeHash;
+  }
   if (!state.sessionId) {
     state.sessionId = sessionId;
   } else {
@@ -293,14 +532,18 @@ export function saveSession(config: GrillConfig, session: SessionState): void {
   ensureHarnessDir(config);
   mkdirSync(sessionDir(config, session.sessionId), { recursive: true });
   session.updatedAt = new Date().toISOString();
-  writeFileSync(
+  writeFileAtomic(
     pathFor(config, session.sessionId, "session.json"),
     serializeSessionState(session),
   );
   writeCurrentSessionId(config, session.sessionId);
 }
 
-export function initSession(config: GrillConfig, spec: string): SessionState {
+export function initSession(
+  config: GrillConfig,
+  spec: string,
+  runGates?: ImmutableRunGates,
+): SessionState {
   ensureHarnessDir(config);
   const sessionId = newSessionId();
 
@@ -315,9 +558,12 @@ export function initSession(config: GrillConfig, spec: string): SessionState {
     sliceIndex: 0,
     fixAttempts: 0,
     sourceCheckoutPath: resolve(config.cwd),
+    runGates,
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+
+  recordSourceCheckoutBirth(session, config.cwd);
 
   writeFileSync(pathFor(config, sessionId, "SPEC.md"), `# Spec\n\n${spec}\n`);
   writeFileSync(
@@ -430,6 +676,23 @@ export function completePlanWaveSteps(
   return Math.max(...indices) + 1;
 }
 
+export function completeAllPlanSteps(
+  config: GrillConfig,
+  session: SessionState,
+  options?: { finalize?: boolean },
+): void {
+  const planPath = pathFor(config, session.sessionId, "PLAN.md");
+  if (!existsSync(planPath)) return;
+  const before = readFileSync(planPath, "utf8");
+  const steps = parsePlanDag(before);
+  const indices = steps.map((step) => step.index);
+  if (indices.length === 0) return;
+  const after = markPlanSlicesComplete(before, indices, options);
+  if (after !== before) {
+    writeFileSync(planPath, after);
+  }
+}
+
 export function readPlanMarkdown(config: GrillConfig, session: SessionState): string {
   const planPath = pathFor(config, session.sessionId, "PLAN.md");
   if (!existsSync(planPath)) {
@@ -489,6 +752,43 @@ export function clearCookedRankSteps(
   session.cookedRankStepIds = next.length > 0 ? next : undefined;
 }
 
+export function recordReconciledRankStep(session: SessionState, stepId: string): void {
+  const existing = session.reconciledRankStepIds ?? [];
+  if (existing.includes(stepId)) {
+    return;
+  }
+  session.reconciledRankStepIds = [...existing, stepId];
+}
+
+export function clearReconciledRankStep(session: SessionState, stepId: string): void {
+  if (!session.reconciledRankStepIds?.includes(stepId)) {
+    return;
+  }
+  const next = session.reconciledRankStepIds.filter((id) => id !== stepId);
+  session.reconciledRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function clearReconciledRankSteps(
+  session: SessionState,
+  stepIds?: readonly string[],
+): void {
+  if (!stepIds || stepIds.length === 0) {
+    session.reconciledRankStepIds = undefined;
+    return;
+  }
+  const drop = new Set(stepIds);
+  const next = (session.reconciledRankStepIds ?? []).filter((id) => !drop.has(id));
+  session.reconciledRankStepIds = next.length > 0 ? next : undefined;
+}
+
+export function promoteReconciledToCooked(session: SessionState, stepId: string): void {
+  if (!session.reconciledRankStepIds?.includes(stepId)) {
+    return;
+  }
+  clearReconciledRankStep(session, stepId);
+  recordCookedRankStep(session, stepId);
+}
+
 export function recordMergedRankStep(session: SessionState, stepId: string): void {
   const existing = session.mergedRankStepIds ?? [];
   if (existing.includes(stepId)) {
@@ -518,6 +818,26 @@ export function clearMergedRankSteps(
   session.mergedRankStepIds = next.length > 0 ? next : undefined;
 }
 
+export function recordParentExecutorAgentId(session: SessionState, agentId: string): void {
+  session.parentExecutorAgentId = agentId;
+}
+
+export function resolveParentExecutorAgentId(
+  session: SessionState,
+  persistExecutorSession: boolean,
+): string | undefined {
+  if (!persistExecutorSession) {
+    return undefined;
+  }
+  return session.parentExecutorAgentId;
+}
+
+export function forgetParentExecutorAgentId(session: SessionState): void {
+  if (session.parentExecutorAgentId !== undefined) {
+    delete session.parentExecutorAgentId;
+  }
+}
+
 export function recordExecutorAgentId(
   session: SessionState,
   stepId: string,
@@ -535,13 +855,16 @@ export function resolveExecutorAgentId(
   if (!persistExecutorSession) {
     return undefined;
   }
-  if (session.executorAgentIds?.[stepId]) {
-    return session.executorAgentIds[stepId];
+  return session.executorAgentIds?.[stepId];
+}
+
+export function forgetExecutorAgentId(session: SessionState, stepId: string): void {
+  if (!session.executorAgentIds?.[stepId]) {
+    return;
   }
-  if (session.currentRankId === stepId && session.executorAgentId) {
-    return session.executorAgentId;
-  }
-  return undefined;
+  const next = { ...session.executorAgentIds };
+  delete next[stepId];
+  session.executorAgentIds = Object.keys(next).length > 0 ? next : undefined;
 }
 
 export function setCurrentRankStep(session: SessionState, stepId: string | undefined): void {
@@ -564,13 +887,46 @@ export function clearCurrentRankWave(session: SessionState): void {
     session.currentRankStepIds ??
     (session.currentRankId ? [session.currentRankId] : []);
   clearCookedRankSteps(session, waveIds);
+  clearReconciledRankSteps(session, waveIds);
   clearMergedRankSteps(session, waveIds);
   session.currentRankStepIds = undefined;
   session.currentRankId = undefined;
 }
 
+export function clearRankTracking(session: SessionState): void {
+  session.currentRankStepIds = undefined;
+  session.currentRankId = undefined;
+  session.cookedRankStepIds = undefined;
+  session.reconciledRankStepIds = undefined;
+  session.mergedRankStepIds = undefined;
+  session.childWorktreePaths = undefined;
+}
+
 export function appendRecoveryNotes(session: SessionState, note: string): void {
-  session.recoveryNotes = session.recoveryNotes ? `${session.recoveryNotes}\n${note}` : note;
+  const safeNote = redactSecrets(note);
+  session.recoveryNotes = session.recoveryNotes
+    ? `${session.recoveryNotes}\n${safeNote}`
+    : safeNote;
+}
+
+export function setSessionRecovery(session: SessionState, recovery: RecoveryState): void {
+  session.recovery = recovery.stepId
+    ? { ...recovery, stepId: redactSecrets(recovery.stepId) }
+    : recovery;
+}
+
+export function clearSessionRecovery(session: SessionState): void {
+  if (session.recovery !== undefined) {
+    delete session.recovery;
+  }
+}
+
+export { clearPlatingCheckpoint, invalidatePlatingCheckpoint } from "../plating/plating-checkpoint.js";
+
+const FAKE_MERGE_AUDIT_SCOPE_HEADER = /^\[(child|parent|rebase):[^\]\n]+\]$/gm;
+
+function sanitizeMergeAuditNoteBody(note: string): string {
+  return note.replace(FAKE_MERGE_AUDIT_SCOPE_HEADER, (line) => `(${line.slice(1, -1)})`);
 }
 
 export function appendMergeAuditNotes(
@@ -578,10 +934,37 @@ export function appendMergeAuditNotes(
   label: string,
   note: string,
 ): void {
-  const entry = `[${label}]\n${note.trim()}`;
+  const entry = `[${label}]\n${sanitizeMergeAuditNoteBody(redactSecrets(note.trim()))}`;
   session.mergeAuditNotes = session.mergeAuditNotes
     ? `${session.mergeAuditNotes}\n\n${entry}`
     : entry;
+}
+
+export function resetMergeAuditNotes(session: SessionState): void {
+  session.mergeAuditNotes = undefined;
+}
+
+function splitMergeAuditEntries(notes: string): { label: string; text: string }[] {
+  const headings = [...notes.matchAll(/^\[([^\]\n]+)\]$/gm)];
+  return headings.map((heading, position) => {
+    const start = heading.index!;
+    const end = headings[position + 1]?.index ?? notes.length;
+    return { label: heading[1]!, text: notes.slice(start, end).trim() };
+  });
+}
+
+export function selectMergeAuditNotesForStep(
+  session: SessionState,
+  stepId: string | undefined,
+): string | undefined {
+  const notes = session.mergeAuditNotes?.trim();
+  if (!notes || !stepId) {
+    return notes || undefined;
+  }
+  const scoped = splitMergeAuditEntries(notes)
+    .filter((entry) => entry.label.slice(entry.label.indexOf(":") + 1) === stepId)
+    .map((entry) => entry.text);
+  return scoped.length > 0 ? scoped.join("\n\n") : undefined;
 }
 
 export function formatLogLine(message: string, iso: string = new Date().toISOString()): string {
@@ -596,6 +979,5 @@ export function log(config: GrillConfig, session: SessionState | null, message: 
   const dir = sessionDir(config, session.sessionId);
   if (!existsSync(dir)) return;
   const logPath = pathFor(config, session.sessionId, "run.log");
-  const prev = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
-  writeFileSync(logPath, prev + line);
+  appendFileSync(logPath, line);
 }

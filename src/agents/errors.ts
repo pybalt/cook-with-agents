@@ -11,3 +11,17 @@ export class ProviderFatalError extends Error {
     this.name = "ProviderFatalError";
   }
 }
+
+export class InvalidAgentOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidAgentOutputError";
+  }
+}
+
+export class InfrastructureError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InfrastructureError";
+  }
+}

@@ -1,12 +1,18 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  classifyWaitOutcome,
+} from "../cli/wait-supervisor.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
+import { RecoverableSessionError, ProviderFatalError } from "../agents/errors.js";
+import { LockHeldError } from "../kitchen/lock.js";
 import { runIntegrateCommand } from "../cli/integrate-cli.js";
 import { runWaitCommand } from "../cli/wait-cli.js";
 import {
   ensureParentWorktree,
   createProcessGitRunner,
+  runGitBestEffort,
   runGitOrThrow,
   type GitRunner,
   type WorktreeContext,
@@ -20,7 +26,9 @@ import {
 } from "../kitchen/integrate.js";
 import {
   pathFor,
+  recordSourceCheckoutBirth,
   saveSession,
+  verifySourceCheckoutBirth,
   writeCurrentSessionId,
 } from "../kitchen/state.js";
 
@@ -76,10 +84,65 @@ function writeSession(
   saveSession(config, session);
 }
 
+function runClassifyWaitOutcomeSelfcheck(): void {
+  const baseSession: SessionState = {
+    sessionId: DISH_ID,
+    spec: "spec",
+    phase: "recovery",
+    iteration: 1,
+    sliceIndex: 0,
+    fixAttempts: 0,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    recovery: {
+      intent: "continue-rank",
+      cause: "operational",
+      attempts: 1,
+      madeProgress: true,
+    },
+  };
+
+  assert(
+    classifyWaitOutcome({ kind: "return", exitCode: 0 }, baseSession) === "ok",
+    "recovery phase with exit 0 must be ok",
+  );
+  assert(
+    classifyWaitOutcome({ kind: "return", exitCode: 1 }, baseSession) === "ok",
+    "recovery phase with non-zero exit must not be treated as fatal operational",
+  );
+  assert(
+    classifyWaitOutcome(
+      { kind: "return", exitCode: 0 },
+      {
+        ...baseSession,
+        recovery: {
+          intent: "continue-rank",
+          cause: "transport",
+          attempts: 1,
+          madeProgress: false,
+        },
+      },
+    ) === "transport",
+    "recovery transport cause must classify as transport even on exit 0",
+  );
+  assert(
+    classifyWaitOutcome(
+      { kind: "return", exitCode: 1 },
+      { ...baseSession, phase: "implement", recovery: undefined },
+    ) === "operational",
+    "non-recovery non-zero exit remains operational",
+  );
+}
+
 async function runWaitIntegrateSelfcheck(): Promise<void> {
   const cwd = mkdtempSync(join(tmpdir(), "wait-integrate-selfcheck-"));
   const kitchenDir = ".kitchen-wait-integrate";
   const config = makeConfig(cwd, kitchenDir);
+  const tempRepos: string[] = [];
+  const trackTempRepo = (path: string): string => {
+    tempRepos.push(path);
+    return path;
+  };
 
   try {
     writeSession(config, {
@@ -94,27 +157,332 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     writeCurrentSessionId(config, DISH_ID);
 
-    const pending = runWaitCommand({ ...config, command: "wait", resume: false, force: false, dryRun: false, spec: "", dishId: DISH_ID });
-    const pendingTimer = setTimeout(() => {
-      const doneSession: SessionState = {
-        sessionId: DISH_ID,
-        spec: "spec",
-        phase: "done",
-        iteration: 1,
-        sliceIndex: 1,
-        fixAttempts: 0,
-        parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
-        lastVerdict: "DONE",
-        startedAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-      };
-      finalizeDishTerminalState(config, doneSession);
-    }, 80);
-    const waitExit = await pending;
-    clearTimeout(pendingTimer);
+    const settledDoneSession: SessionState = {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: `${kitchenDir}/dishes/${DISH_ID}/trees/parent`,
+      lastVerdict: "DONE",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    finalizeDishTerminalState(config, settledDoneSession);
+    let settledRunnerCalls = 0;
+    const waitExit = await runWaitCommand(
+      { ...config, command: "wait", resume: false, force: false, dryRun: false, spec: "", dishId: DISH_ID },
+      async () => {
+        settledRunnerCalls += 1;
+        return 0;
+      },
+    );
     assert(waitExit === 0, "wait should exit 0 on done");
+    assert(settledRunnerCalls === 0, "settled wait should not invoke resume runner");
     const summary = readServiceSummary(config, DISH_ID);
     assert(summary !== null && summary.includes("Phase: done"), "wait should print settled summary");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let fatalExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+      },
+      async () => {
+        throw new ProviderFatalError("auth revoked");
+      },
+    );
+    assert(fatalExit === 1, "provider-fatal resume should exit 1");
+
+    let transportCalls = 0;
+    const circuitExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        transportCalls += 1;
+        throw new RecoverableSessionError("transport stall");
+      },
+    );
+    assert(circuitExit === 1, "transport without progress should circuit-break");
+    assert(transportCalls >= 3, "transport retries should run before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let progressCalls = 0;
+    const progressExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 1,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        progressCalls += 1;
+        if (progressCalls === 1) {
+          writeSession(config, {
+            sessionId: DISH_ID,
+            spec: "spec",
+            phase: "implement",
+            iteration: 1,
+            sliceIndex: 1,
+            fixAttempts: 0,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:01.000Z",
+          });
+          throw new RecoverableSessionError("transport stall");
+        }
+        finalizeDishTerminalState(config, settledDoneSession);
+        return 0;
+      },
+    );
+    assert(progressExit === 0, "progress reset should allow wait to settle");
+    assert(progressCalls >= 2, "progress reset should retry after fingerprint advance");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let recoveryCauseCalls = 0;
+    const recoveryCauseExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        recoveryCauseCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:00:0${recoveryCauseCalls}.000Z`,
+          recovery: {
+            intent: "continue-rank",
+            cause: "transport",
+            attempts: recoveryCauseCalls,
+            madeProgress: false,
+          },
+        });
+        return 0;
+      },
+    );
+    assert(recoveryCauseExit === 1, "recovery transport cause without tuple advance should circuit-break");
+    assert(recoveryCauseCalls >= 3, "recovery transport cause should retry before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let updatedAtCalls = 0;
+    const updatedAtExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 2,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        updatedAtCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:00:0${updatedAtCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(updatedAtExit === 1, "updatedAt-only bumps should count toward circuit-break");
+    assert(updatedAtCalls >= 3, "updatedAt-only bumps should retry before circuit-break");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let spinCalls = 0;
+    const spinExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 50,
+        maxSupervisorRestartsWithoutPlanProgress: 3,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        spinCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: "implement",
+          iteration: 1 + spinCalls,
+          sliceIndex: 0,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:01:0${spinCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(spinExit === 1, "iterating without plan progress should circuit-break");
+    assert(spinCalls >= 4, "plan-progress breaker should allow budgeted retries before tripping");
+    assert(spinCalls <= 7, "plan-progress breaker must not spin far past its budget");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let lockBusyCalls = 0;
+    const lockBusyExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 1,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        lockBusyCalls += 1;
+        if (lockBusyCalls >= 4) {
+          finalizeDishTerminalState(config, settledDoneSession);
+          return 0;
+        }
+        throw new LockHeldError(4242);
+      },
+    );
+    assert(lockBusyExit === 0, "lock busy should backoff without tripping progress budget");
+    assert(lockBusyCalls >= 4, "lock busy should keep retrying until terminal");
+
+    writeSession(config, {
+      sessionId: DISH_ID,
+      spec: "spec",
+      phase: "implement",
+      iteration: 1,
+      sliceIndex: 0,
+      fixAttempts: 0,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    let advanceCalls = 0;
+    const advanceExit = await runWaitCommand(
+      {
+        ...config,
+        command: "wait",
+        resume: false,
+        force: false,
+        dryRun: false,
+        spec: "",
+        dishId: DISH_ID,
+        maxSupervisorRestartsWithoutProgress: 50,
+        maxSupervisorRestartsWithoutPlanProgress: 3,
+        supervisorBackoffMaxMs: 1,
+      },
+      async () => {
+        advanceCalls += 1;
+        writeSession(config, {
+          sessionId: DISH_ID,
+          spec: "spec",
+          phase: advanceCalls >= 5 ? "done" : "implement",
+          iteration: 1 + advanceCalls,
+          sliceIndex: advanceCalls,
+          fixAttempts: 0,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: `2026-01-01T00:02:0${advanceCalls}.000Z`,
+        });
+        return 0;
+      },
+    );
+    assert(advanceExit === 0, "advancing sliceIndex must not trip the plan-progress breaker");
+    assert(advanceCalls === 5, "dish advancing through plan steps should run to completion");
 
     writeSession(config, {
       sessionId: DISH_ID,
@@ -149,7 +517,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(failedExit === 1, "wait should exit non-zero on failed");
 
-    const sourceCheckout = mkdtempSync(join(tmpdir(), "wait-integrate-source-"));
+    const sourceCheckout = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-source-")));
     const git = createProcessGitRunner();
     initGitRepo(sourceCheckout, git, [kitchenDir]);
     const integrateConfig = makeConfig(sourceCheckout, kitchenDir);
@@ -165,7 +533,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     runGitOrThrow(git, parent.path, ["add", "feature.txt"]);
     runGitOrThrow(git, parent.path, ["commit", "-m", "parent feature"]);
 
-    const doneSession: SessionState = {
+    const integrateDoneSession: SessionState = {
       sessionId: DISH_ID,
       spec: "spec",
       phase: "done",
@@ -177,9 +545,11 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       startedAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
-    writeSession(integrateConfig, doneSession);
+    writeSession(integrateConfig, integrateDoneSession);
+    recordSourceCheckoutBirth(integrateDoneSession, sourceCheckout, git);
+    saveSession(integrateConfig, integrateDoneSession);
 
-    const clean = integrateParentIntoSourceCheckout(doneSession, git);
+    const clean = integrateParentIntoSourceCheckout(integrateDoneSession, git);
     assert(clean.status === "success", "clean integrate should succeed");
     assert(
       existsSync(join(sourceCheckout, "feature.txt")),
@@ -196,7 +566,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(cliExit === 0, "integrate CLI should exit 0 on already-merged clean state");
 
-    const dirtySource = mkdtempSync(join(tmpdir(), "wait-integrate-dirty-"));
+    const dirtySource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-dirty-")));
     initGitRepo(dirtySource, git, [kitchenDir]);
     const dirtyDishId = "20260101T000002Z-cccc";
     const dirtyConfig = makeConfig(dirtySource, kitchenDir);
@@ -237,7 +607,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       );
     }
 
-    const untrackedSource = mkdtempSync(join(tmpdir(), "wait-integrate-untracked-"));
+    const untrackedSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-untracked-")));
     initGitRepo(untrackedSource, git, [kitchenDir]);
     const untrackedDishId = "20260101T000004Z-eeee";
     const untrackedConfig = makeConfig(untrackedSource, kitchenDir);
@@ -300,7 +670,7 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
       );
     }
 
-    const conflictSource = mkdtempSync(join(tmpdir(), "wait-integrate-conflict-"));
+    const conflictSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-conflict-")));
     initGitRepo(conflictSource, git, [kitchenDir]);
 
     const conflictDishId = "20260101T000001Z-bbbb";
@@ -355,11 +725,108 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
     });
     assert(conflictCliExit === 1, "integrate CLI should exit non-zero on conflict");
 
-    rmSync(sourceCheckout, { recursive: true, force: true });
-    rmSync(dirtySource, { recursive: true, force: true });
-    rmSync(untrackedSource, { recursive: true, force: true });
-    rmSync(conflictSource, { recursive: true, force: true });
+    const mergeHeadSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-merge-head-")));
+    initGitRepo(mergeHeadSource, git, [kitchenDir]);
+    const mergeHeadDishId = "20260101T000005Z-ffff";
+    const mergeHeadConfig = makeConfig(mergeHeadSource, kitchenDir);
+    const mergeHeadDishDir = resolve(mergeHeadSource, kitchenDir, "dishes", mergeHeadDishId);
+    mkdirSync(mergeHeadDishDir, { recursive: true });
+    const mergeHeadCtx: WorktreeContext = {
+      sourceCheckout: mergeHeadSource,
+      dishSessionDir: mergeHeadDishDir,
+      sessionId: mergeHeadDishId,
+    };
+    const mergeHeadParent = ensureParentWorktree(mergeHeadCtx, git);
+    writeFileSync(join(mergeHeadParent.path, "merge-head-feature.txt"), "from parent\n");
+    runGitOrThrow(git, mergeHeadParent.path, ["add", "merge-head-feature.txt"]);
+    runGitOrThrow(git, mergeHeadParent.path, ["commit", "-m", "parent merge-head feature"]);
+
+    runGitOrThrow(git, mergeHeadSource, ["checkout", "-b", "side"]);
+    writeFileSync(join(mergeHeadSource, "side.txt"), "side\n");
+    runGitOrThrow(git, mergeHeadSource, ["add", "side.txt"]);
+    runGitOrThrow(git, mergeHeadSource, ["commit", "-m", "side commit"]);
+    runGitOrThrow(git, mergeHeadSource, ["checkout", "@{-1}"]);
+    runGitBestEffort(git, mergeHeadSource, ["merge", "--no-ff", "--no-commit", "side"]);
+    assert(
+      runGitBestEffort(git, mergeHeadSource, ["rev-parse", "-q", "MERGE_HEAD"]).exitCode === 0,
+      "merge in progress should leave MERGE_HEAD",
+    );
+
+    const mergeHeadSession: SessionState = {
+      sessionId: mergeHeadDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: mergeHeadParent.path,
+      sourceCheckoutPath: mergeHeadSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    writeSession(mergeHeadConfig, mergeHeadSession);
+
+    const mergeHead = integrateParentIntoSourceCheckout(mergeHeadSession, git);
+    assert(mergeHead.status === "error", "integrate with MERGE_HEAD should be refused");
+    if (mergeHead.status === "error") {
+      assert(
+        mergeHead.message.includes("merge in progress"),
+        "MERGE_HEAD refusal should mention the merge in progress",
+      );
+    }
+    assert(
+      runGitBestEffort(git, mergeHeadSource, ["rev-parse", "-q", "MERGE_HEAD"]).exitCode === 0,
+      "integrate refusal must not auto-abort the in-progress merge",
+    );
+    runGitBestEffort(git, mergeHeadSource, ["merge", "--abort"]);
+
+    const birthDriftSource = trackTempRepo(mkdtempSync(join(tmpdir(), "wait-integrate-birth-drift-")));
+    initGitRepo(birthDriftSource, git, [kitchenDir]);
+    const birthDriftDishId = "20260101T000006Z-gggg";
+    const birthDriftConfig = makeConfig(birthDriftSource, kitchenDir);
+    const birthDriftDishDir = resolve(birthDriftSource, kitchenDir, "dishes", birthDriftDishId);
+    mkdirSync(birthDriftDishDir, { recursive: true });
+    const birthDriftCtx: WorktreeContext = {
+      sourceCheckout: birthDriftSource,
+      dishSessionDir: birthDriftDishDir,
+      sessionId: birthDriftDishId,
+    };
+    const birthDriftParent = ensureParentWorktree(birthDriftCtx, git);
+    writeFileSync(join(birthDriftParent.path, "birth-drift.txt"), "from parent\n");
+    runGitOrThrow(git, birthDriftParent.path, ["add", "birth-drift.txt"]);
+    runGitOrThrow(git, birthDriftParent.path, ["commit", "-m", "parent birth drift feature"]);
+
+    const birthDriftSession: SessionState = {
+      sessionId: birthDriftDishId,
+      spec: "spec",
+      phase: "done",
+      iteration: 1,
+      sliceIndex: 1,
+      fixAttempts: 0,
+      parentWorktreePath: birthDriftParent.path,
+      sourceCheckoutPath: birthDriftSource,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    recordSourceCheckoutBirth(birthDriftSession, birthDriftSource, git);
+    writeSession(birthDriftConfig, birthDriftSession);
+    runGitOrThrow(git, birthDriftSource, ["checkout", "-b", "drift-branch"]);
+    const drift = integrateParentIntoSourceCheckout(birthDriftSession, git);
+    assert(drift.status === "error", "integrate should refuse when source checkout branch drifted");
+    if (drift.status === "error") {
+      assert(
+        drift.message.includes("branch changed"),
+        "branch drift refusal should mention branch change",
+      );
+    }
+    assert(
+      verifySourceCheckoutBirth(birthDriftSession, birthDriftSource, git)?.includes("branch changed") === true,
+      "verifySourceCheckoutBirth should detect branch drift",
+    );
   } finally {
+    for (const repo of tempRepos) {
+      rmSync(repo, { recursive: true, force: true });
+    }
     const harnessPath = resolve(cwd, kitchenDir);
     if (existsSync(harnessPath)) {
       rmSync(harnessPath, { recursive: true, force: true });
@@ -368,4 +835,5 @@ async function runWaitIntegrateSelfcheck(): Promise<void> {
   }
 }
 
+await runClassifyWaitOutcomeSelfcheck();
 await runWaitIntegrateSelfcheck();

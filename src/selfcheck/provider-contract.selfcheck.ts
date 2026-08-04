@@ -5,6 +5,8 @@ import type {
   AgentProvider,
   CookSessionPort,
   CreateCookSessionParams,
+  ForagerRunParams,
+  ProviderCapabilities,
 } from "../agents/provider.js";
 import type { AgentRunHooks } from "../agents/hooks.js";
 import { adaptCookSessionPort } from "../loop/cook-port-adapter.js";
@@ -58,6 +60,14 @@ class MockAgentProvider implements AgentProvider {
 
   async runTaster(_prompt: string, _hooks?: AgentRunHooks): Promise<string> {
     return "TASTE: PASS";
+  }
+
+  async runForager(_params: ForagerRunParams): Promise<string> {
+    return "FORAGE: done";
+  }
+
+  capabilities(): ProviderCapabilities {
+    return { webSearch: true };
   }
 
   createCookSession(params: CreateCookSessionParams): CookSessionPort {
@@ -168,6 +178,30 @@ function runTransportClassification(): void {
     classifyProviderError(new ProviderFatalError("invalid api key")) === "fatal",
     "ProviderFatalError should classify as fatal",
   );
+
+  const classificationTable: Array<{ label: string; err: unknown; expected: "recoverable" | "fatal" }> = [
+    { label: "model not found", err: new Error("model not found: no-such-model"), expected: "fatal" },
+    { label: "bare 404", err: new Error("request failed with status 404"), expected: "fatal" },
+    { label: "agent not found", err: new Error("agent abc123 not found"), expected: "recoverable" },
+    { label: "not found without agent context", err: new Error("page not found"), expected: "fatal" },
+    { label: "stale without agent context", err: new Error("stale configuration cache"), expected: "fatal" },
+    { label: "429", err: new Error("request failed with status 429"), expected: "recoverable" },
+    { label: "rate limit text", err: new Error("rate limit exceeded, slow down"), expected: "recoverable" },
+    { label: "503", err: new Error("upstream returned 503"), expected: "recoverable" },
+    { label: "500", err: new Error("internal error 500"), expected: "recoverable" },
+    { label: "401", err: new Error("401 unauthorized"), expected: "fatal" },
+    {
+      label: "ProviderFatalError beats message matchers",
+      err: new ProviderFatalError("429 rate limit"),
+      expected: "fatal",
+    },
+  ];
+  for (const { label, err, expected } of classificationTable) {
+    assert(
+      classifyProviderError(err) === expected,
+      `${label} should classify as ${expected}`,
+    );
+  }
 }
 
 async function runProviderContractSelfcheck(): Promise<void> {

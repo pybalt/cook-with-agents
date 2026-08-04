@@ -1,11 +1,21 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { buildCommandCourses } from "../plating/course-registry.js";
 import {
   parseFailedCourseFromCombined,
   runCoursePipeline,
 } from "../plating/course-pipeline.js";
+import {
+  computePlatingFingerprint,
+  createPlatingCheckpoint,
+  readParentHeadSha,
+  readWorktreeDirtyHash,
+  recordPlatingCourseCompleted,
+  validatePlatingCheckpointForResume,
+} from "../plating/plating-checkpoint.js";
 import {
   type Course,
   type CourseContext,
@@ -65,6 +75,7 @@ function assertPlatingImportBoundary(): void {
     "command-course.ts",
     "course-registry.ts",
     "course-pipeline.ts",
+    "plating-checkpoint.ts",
     "taster-course.ts",
     "taster-verdict.ts",
   ];
@@ -261,6 +272,257 @@ async function runCoursePipelineSelfcheck(): Promise<void> {
     passFalseExitZero.combined.includes("(stopped — remaining commands not run)"),
     "pass false with exit 0 should include stopped line",
   );
+
+  const resumeExecutions: string[] = [];
+  const resumeCourses: Course[] = [
+    {
+      kind: "tracked",
+      label: "npm run typecheck",
+      execute() {
+        resumeExecutions.push("npm run typecheck");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "typecheck ok",
+          stdout: "typecheck ok",
+          stderr: "",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "npm test",
+      execute() {
+        resumeExecutions.push("npm test");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "tests ok",
+          stdout: "tests ok",
+          stderr: "",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "npm run lint",
+      execute() {
+        resumeExecutions.push("npm run lint");
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "lint ok",
+          stdout: "lint ok",
+          stderr: "",
+        });
+      },
+    },
+  ];
+
+  const fingerprint = computePlatingFingerprint({
+    courseIds: ["npm run typecheck", "npm test", "npm run lint"],
+    parentHeadSha: "deadbeef",
+    sliceIndex: 0,
+  });
+  let checkpoint = createPlatingCheckpoint(fingerprint);
+  checkpoint = recordPlatingCourseCompleted(checkpoint, 0, "npm run typecheck", 0, "typecheck ok");
+  checkpoint = recordPlatingCourseCompleted(checkpoint, 1, "npm test", 0, "tests ok");
+  const startIndex = validatePlatingCheckpointForResume(checkpoint, fingerprint);
+  assert(startIndex === 2, "valid checkpoint should resume from nextIndex");
+
+  const resumed = await runCoursePipeline(resumeCourses, { cwd: process.cwd() }, {
+    startIndex,
+    completedSnapshot: checkpoint.completed,
+  });
+  assert(resumed.exitCode === 0, "resumed pipeline should pass");
+  assert(resumeExecutions.length === 1, "resumed pipeline should only run remaining course");
+  assert(resumeExecutions[0] === "npm run lint", "resumed pipeline should run course 3 only");
+  assert(resumed.combined.includes("typecheck ok"), "resumed combined should include prior completions");
+  assert(resumed.combined.includes("tests ok"), "resumed combined should include prior completions");
+  assert(resumed.combined.includes("lint ok"), "resumed combined should include new completion");
+
+  const driftFingerprint = computePlatingFingerprint({
+    courseIds: ["npm run typecheck", "npm test", "npm run lint"],
+    parentHeadSha: "newhead",
+    sliceIndex: 0,
+  });
+  assert(
+    validatePlatingCheckpointForResume(checkpoint, driftFingerprint) === 0,
+    "fingerprint drift should invalidate resume start index",
+  );
+
+  const gitRepo = mkdtempSync(join(tmpdir(), "grill-plating-dirty-"));
+  try {
+    spawnSync("git", ["init"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["config", "user.email", "plating@test"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["config", "user.name", "plating selfcheck"], { cwd: gitRepo, encoding: "utf8" });
+    writeFileSync(join(gitRepo, "base.txt"), "base\n");
+    spawnSync("git", ["add", "base.txt"], { cwd: gitRepo, encoding: "utf8" });
+    spawnSync("git", ["commit", "-m", "init"], { cwd: gitRepo, encoding: "utf8" });
+    const cleanHead = readParentHeadSha(gitRepo);
+    const cleanFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      parentPath: gitRepo,
+      sliceIndex: 0,
+    });
+    writeFileSync(join(gitRepo, "dirty.txt"), "dirty\n");
+    const dirtyFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      parentPath: gitRepo,
+      sliceIndex: 0,
+    });
+    assert(
+      cleanFingerprint !== dirtyFingerprint,
+      "uncommitted worktree changes must change plating fingerprint",
+    );
+    const explicitDirty = readWorktreeDirtyHash(gitRepo);
+    const explicitFingerprint = computePlatingFingerprint({
+      courseIds: ["npm test"],
+      parentHeadSha: cleanHead,
+      worktreeDirtyHash: explicitDirty,
+      sliceIndex: 0,
+    });
+    assert(
+      explicitFingerprint === dirtyFingerprint,
+      "worktreeDirtyHash input should match parentPath-derived dirty fingerprint",
+    );
+  } finally {
+    rmSync(gitRepo, { recursive: true, force: true });
+  }
+}
+
+async function runFailedCourseResumeSelfcheck(): Promise<void> {
+  const fingerprint = computePlatingFingerprint({
+    courseIds: ["course-alpha", "course-beta"],
+    parentHeadSha: "deadbeef",
+    sliceIndex: 0,
+  });
+
+  const firstRunExecutions: number[] = [];
+  const recordedEntries: { index: number; courseId: string; exitCode: number }[] = [];
+  let checkpoint = createPlatingCheckpoint(fingerprint);
+
+  const failingFirstRun: Course[] = [
+    {
+      kind: "tracked",
+      label: "course-alpha",
+      execute() {
+        firstRunExecutions.push(0);
+        return Promise.resolve({
+          pass: false,
+          exitCode: 1,
+          evidence: "alpha failed",
+          stdout: "",
+          stderr: "alpha failed",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "course-beta",
+      execute() {
+        firstRunExecutions.push(1);
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "beta ok",
+          stdout: "beta ok",
+          stderr: "",
+        });
+      },
+    },
+  ];
+
+  const firstRun = await runCoursePipeline(failingFirstRun, { cwd: process.cwd() }, {
+    onCourseCompleted(entry) {
+      recordedEntries.push({ index: entry.index, courseId: entry.courseId, exitCode: entry.exitCode });
+      checkpoint = recordPlatingCourseCompleted(
+        checkpoint,
+        entry.index,
+        entry.courseId,
+        entry.exitCode,
+        entry.output,
+      );
+    },
+  });
+  assert(firstRun.exitCode === 1, "first run should fail on course 1");
+  assert(firstRunExecutions.length === 1, "first run should stop at failing course 1");
+  assert(
+    !recordedEntries.some((entry) => entry.index === 0),
+    "failing course must not fire onCourseCompleted",
+  );
+  assert(
+    !checkpoint.completed.some((entry) => entry.index === 0),
+    "checkpoint must have no completed entry for failed course index 0",
+  );
+
+  const resumeStartIndex = validatePlatingCheckpointForResume(checkpoint, fingerprint);
+  assert(resumeStartIndex === 0, "resume with unchanged fingerprint should restart failed course");
+
+  const secondRunExecutions: number[] = [];
+  const passingSecondRun: Course[] = [
+    {
+      kind: "tracked",
+      label: "course-alpha",
+      execute() {
+        secondRunExecutions.push(0);
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "alpha ok",
+          stdout: "alpha ok",
+          stderr: "",
+        });
+      },
+    },
+    {
+      kind: "tracked",
+      label: "course-beta",
+      execute() {
+        secondRunExecutions.push(1);
+        return Promise.resolve({
+          pass: true,
+          exitCode: 0,
+          evidence: "beta ok",
+          stdout: "beta ok",
+          stderr: "",
+        });
+      },
+    },
+  ];
+
+  const secondRun = await runCoursePipeline(passingSecondRun, { cwd: process.cwd() }, {
+    startIndex: resumeStartIndex,
+    completedSnapshot: checkpoint.completed,
+  });
+  assert(secondRun.exitCode === 0, "resumed run should pass once course 1 succeeds");
+  assert(secondRunExecutions.includes(0), "resume must re-execute course index 0");
+  assert(secondRunExecutions.includes(1), "resume must execute remaining course index 1");
+
+  let legacyCheckpoint = createPlatingCheckpoint(fingerprint);
+  legacyCheckpoint = recordPlatingCourseCompleted(legacyCheckpoint, 0, "course-alpha", 0, "alpha ok");
+  legacyCheckpoint = recordPlatingCourseCompleted(legacyCheckpoint, 1, "course-beta", 1, "beta failed");
+  legacyCheckpoint = { ...legacyCheckpoint, nextIndex: 2 };
+  assert(
+    validatePlatingCheckpointForResume(legacyCheckpoint, fingerprint) === 1,
+    "legacy checkpoint with recorded failed entry should clamp resume to first failed index",
+  );
+
+  const missingGitDir = mkdtempSync(join(tmpdir(), "grill-plating-no-git-"));
+  try {
+    let headShaThrew = false;
+    try {
+      readParentHeadSha(missingGitDir);
+    } catch {
+      headShaThrew = true;
+    }
+    assert(headShaThrew, "readParentHeadSha should throw when git rev-parse fails");
+  } finally {
+    rmSync(missingGitDir, { recursive: true, force: true });
+  }
 }
 
 await runCoursePipelineSelfcheck();
+await runFailedCourseResumeSelfcheck();

@@ -6,6 +6,7 @@ import {
 } from "./worktrees/index.js";
 import type { SessionState } from "../types/types.js";
 import { normalizeSourceCheckoutPath } from "./service-summary.js";
+import { verifySourceCheckoutBirth } from "./state.js";
 
 export interface IntegrateSuccess {
   status: "success";
@@ -97,6 +98,14 @@ export function integrateParentIntoSourceCheckout(
     };
   }
 
+  const birthMismatch = verifySourceCheckoutBirth(session, sourceCheckout, git);
+  if (birthMismatch) {
+    return {
+      status: "error",
+      message: birthMismatch,
+    };
+  }
+
   const branch = parentBranchName(session.sessionId);
 
   if (!parentBranchExists(git, sourceCheckout, branch)) {
@@ -106,7 +115,13 @@ export function integrateParentIntoSourceCheckout(
     };
   }
 
-  abortMergeIfNeeded(git, sourceCheckout);
+  if (mergeInProgress(git, sourceCheckout)) {
+    return {
+      status: "error",
+      message:
+        "Source checkout has a merge in progress — resolve it or run `git merge --abort` yourself before running `cook integrate`",
+    };
+  }
 
   const status = runGitBestEffort(git, sourceCheckout, ["status", "--porcelain"]);
   if (status.exitCode !== 0) {

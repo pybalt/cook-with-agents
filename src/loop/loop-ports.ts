@@ -1,5 +1,5 @@
 import type { AgentRunHooks } from "../agents/hooks.js";
-import type { HarnessLock } from "../kitchen/lock.js";
+import type { AcquireHarnessLockOptions, HarnessLock } from "../kitchen/lock.js";
 import type { GrillConfig, TestResult } from "../types/types.js";
 
 export interface CookPort {
@@ -12,7 +12,7 @@ export interface CookPort {
 export interface CreateCookParams {
   config: GrillConfig;
   existingAgentId?: string;
-  onAgentIdChange?: (agentId: string) => void;
+  onAgentIdChange?: (agentId: string | undefined) => void;
   hooks?: AgentRunHooks;
 }
 
@@ -29,6 +29,6 @@ export interface LoopPorts {
   ) => Promise<string>;
   createCook: (params: CreateCookParams) => CookPort;
   runTests: (config: GrillConfig, hooks?: AgentRunHooks) => Promise<TestResult>;
-  acquireHarnessLock: (config: GrillConfig) => HarnessLock;
+  acquireHarnessLock: (config: GrillConfig, options?: AcquireHarnessLockOptions) => HarnessLock;
   installSignalHandlers: (callbacks: SignalShutdownCallbacks) => () => void;
 }

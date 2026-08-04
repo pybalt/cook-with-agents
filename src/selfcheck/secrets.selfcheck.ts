@@ -16,10 +16,19 @@ function runSecretsSelfcheck(): void {
     `{"apiKey":"${FAKE_KEY}"}`,
     `api_key=${FAKE_KEY}`,
     `leaked ${FAKE_KEY} value`,
+    "ghp_1234567890123456789012345678901234567890",
+    "github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop",
+    "password=super-secret-value",
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----",
+    "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
   ].join("\n");
 
   const redacted = redactSecrets(sample, FAKE_KEY);
   assert(!redacted.includes(FAKE_KEY), "redactSecrets should remove raw key value");
+  assert(!redacted.includes("ghp_1234567890123456789012345678901234567890"), "redactSecrets should remove GitHub token");
+  assert(!redacted.includes("super-secret-value"), "redactSecrets should remove password assignment");
+  assert(!redacted.includes("BEGIN PRIVATE KEY"), "redactSecrets should remove private key block");
+  assert(!redacted.includes("sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"), "redactSecrets should remove common API key");
   assert(redacted.includes(REDACTED_SECRET), "redactSecrets should leave placeholder");
 
   const session: SessionState = {

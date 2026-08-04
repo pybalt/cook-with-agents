@@ -73,6 +73,35 @@ export class WorktreeMergeRecoveryError extends Error {
   }
 }
 
+export class WorktreeRebaseConflictError extends Error {
+  readonly name = "WorktreeRebaseConflictError";
+
+  constructor(
+    public readonly stepId: string,
+    public readonly childPath: string,
+    public readonly parentBranch: string,
+  ) {
+    super(
+      `Rebase conflict rebasing step "${stepId}" onto "${parentBranch}" in "${childPath}"`,
+    );
+  }
+}
+
+export class WorktreeBranchHeldError extends Error {
+  readonly name = "WorktreeBranchHeldError";
+
+  constructor(
+    public readonly branch: string,
+    public readonly holderPath: string,
+    public readonly sourceCheckout: string,
+  ) {
+    super(
+      `Branch "${branch}" is already checked out at "${holderPath}", which is outside this dish's kitchen, so its worktree cannot be created. ` +
+        `Free the branch and resume — either \`git -C "${sourceCheckout}" worktree remove "${holderPath}"\` if that worktree is disposable, or switch that checkout to a different branch.`,
+    );
+  }
+}
+
 export class WorktreeGitTimeoutError extends Error {
   readonly name = "WorktreeGitTimeoutError";
 

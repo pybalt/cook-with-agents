@@ -137,7 +137,7 @@ function buildWhatChangedLines(
   return lines;
 }
 
-function writeFileAtomic(absolutePath: string, content: string): void {
+export function writeFileAtomic(absolutePath: string, content: string): void {
   const directory = dirname(absolutePath);
   mkdirSync(directory, { recursive: true });
   const tempPath = `${absolutePath}.${process.pid}.tmp`;

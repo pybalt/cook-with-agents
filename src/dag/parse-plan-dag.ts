@@ -9,7 +9,9 @@ import {
 const CHECKLIST_LINE =
   /^-\s*\[(x| )\]\s*Step\s+(\d+)\s*:\s*(.+)$/i;
 
-const CURRENT_STEP_HEADING = /^## Current Step\s*$/im;
+const CURRENT_STEP_HEADING = /^##\s+Current Step\s*$/im;
+
+export const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 
 function checklistBody(planMarkdown: string): string {
   const splitAt = planMarkdown.search(CURRENT_STEP_HEADING);
@@ -34,18 +36,22 @@ function parseChecklistTail(tail: string): {
 } {
   let working = tail.trim();
   const dependsOn: string[] = [];
-
-  const depMatch = working.match(/\s+depends_on:\s*\[([^\]]*)\]\s*$/i);
-  if (depMatch) {
-    dependsOn.push(...parseDependsOnList(depMatch[1] ?? ""));
-    working = working.slice(0, depMatch.index).trimEnd();
-  }
-
-  const idMatch = working.match(/\s*\(id:\s*([^\s)]+)\)\s*$/i);
   let explicitId: string | undefined;
-  if (idMatch) {
-    explicitId = idMatch[1]!.trim();
-    working = working.slice(0, idMatch.index).trimEnd();
+
+  for (;;) {
+    const depMatch = working.match(/\s+depends_on:\s*\[([^\]]*)\]\s*$/i);
+    if (depMatch) {
+      dependsOn.push(...parseDependsOnList(depMatch[1] ?? ""));
+      working = working.slice(0, depMatch.index).trimEnd();
+      continue;
+    }
+    const idMatch = working.match(/\s*\(id:\s*([^\s)]+)\)\s*$/i);
+    if (idMatch) {
+      explicitId = idMatch[1]!.trim();
+      working = working.slice(0, idMatch.index).trimEnd();
+      continue;
+    }
+    break;
   }
 
   return { title: working, explicitId, dependsOn };
@@ -63,6 +69,15 @@ function applyLegacyLinearDependencies(steps: PlanStep[]): PlanStep[] {
   });
 }
 
+function assertValidExplicitStepIds(explicitIds: readonly string[]): void {
+  const invalid = explicitIds.filter((id) => !STEP_ID_PATTERN.test(id));
+  if (invalid.length > 0) {
+    throw new DagInvalidPlanError(
+      `Invalid plan step id(s): ${invalid.join(", ")} — step ids must match ${STEP_ID_PATTERN.source}`,
+    );
+  }
+}
+
 function assertUniqueIds(steps: PlanStep[]): void {
   const seen = new Set<string>();
   for (const step of steps) {
@@ -70,6 +85,16 @@ function assertUniqueIds(steps: PlanStep[]): void {
       throw new DagDuplicateStepIdError(step.id);
     }
     seen.add(step.id);
+  }
+}
+
+function assertUniqueIndices(steps: PlanStep[]): void {
+  const seen = new Set<number>();
+  for (const step of steps) {
+    if (seen.has(step.index)) {
+      throw new DagInvalidPlanError(`Duplicate plan step index: ${step.index}`);
+    }
+    seen.add(step.index);
   }
 }
 
@@ -133,6 +158,7 @@ function assertAcyclic(steps: PlanStep[]): void {
 export function parsePlanDag(planMarkdown: string): PlanStep[] {
   const body = checklistBody(planMarkdown);
   const parsed: PlanStep[] = [];
+  const explicitIds: string[] = [];
   let hasExplicitId = false;
 
   for (const line of body.split(/\r?\n/)) {
@@ -150,6 +176,7 @@ export function parsePlanDag(planMarkdown: string): PlanStep[] {
     const tail = parseChecklistTail(match[3]!);
     if (tail.explicitId) {
       hasExplicitId = true;
+      explicitIds.push(tail.explicitId);
     }
 
     const id = tail.explicitId ?? syntheticStepId(index);
@@ -166,10 +193,13 @@ export function parsePlanDag(planMarkdown: string): PlanStep[] {
     throw new DagInvalidPlanError("Plan has no checklist steps");
   }
 
+  assertValidExplicitStepIds(explicitIds);
+
   parsed.sort((a, b) => a.index - b.index);
 
   const steps = hasExplicitId ? parsed : applyLegacyLinearDependencies(parsed);
   assertUniqueIds(steps);
+  assertUniqueIndices(steps);
   assertKnownDependencies(steps);
   assertAcyclic(steps);
   return steps;

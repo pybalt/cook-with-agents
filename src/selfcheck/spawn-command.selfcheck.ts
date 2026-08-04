@@ -1,5 +1,9 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseTestCommandArgv } from "../config/config.js";
-import { COMMAND_TIMEOUT_MS, spawnCommandSync } from "../plating/spawn-command.js";
+import { COMMAND_TIMEOUT_MS, escapeCmdMeta, spawnCommandSync } from "../plating/spawn-command.js";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -31,6 +35,15 @@ function runSpawnCommandSelfcheck(): void {
   assertThrows(() => parseTestCommandArgv("   "), "whitespace-only testCommand");
   assertThrows(() => parseTestCommandArgv("npm\0run"), "NUL in testCommand");
 
+  assert(
+    escapeCmdMeta("%CD%") === "%%CD%%",
+    "cmd metacharacters must be escaped before cmd /c shim",
+  );
+  assert(
+    escapeCmdMeta("hello!") === "hello^^!",
+    "delayed-expansion metacharacters must be escaped for cmd /c shim",
+  );
+
   if (process.platform === "win32") {
     const result = spawnCommandSync("npm", ["--version"], {
       cwd: process.cwd(),
@@ -47,6 +60,20 @@ function runSpawnCommandSelfcheck(): void {
       result.status === 0 || !result.error,
       `spawnCommandSync(npm, --version) should succeed on Windows, status=${result.status} error=${result.error?.message ?? "none"}`,
     );
+
+    const shimDir = mkdtempSync(join(tmpdir(), "spawn-shim-selfcheck-"));
+    try {
+      const cmdPath = join(shimDir, "echo args.cmd");
+      writeFileSync(cmdPath, "@echo off\r\necho [%~1]\r\n");
+      const direct = spawnSync(cmdPath, ["hello"], { cwd: shimDir, encoding: "utf8" });
+      const directCode = (direct.error as NodeJS.ErrnoException | undefined)?.code;
+      assert(
+        directCode === "EINVAL" || directCode === "ENOENT",
+        `direct .cmd spawn should fail with EINVAL/ENOENT (the shim trigger), got ${directCode}`,
+      );
+    } finally {
+      rmSync(shimDir, { recursive: true, force: true });
+    }
   }
 }
 

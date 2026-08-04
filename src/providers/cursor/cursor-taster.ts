@@ -2,7 +2,7 @@ import { Agent } from "@cursor/sdk";
 import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { AgentRunHooks } from "../../agents/hooks.js";
-import { modelLabel, recordUsage } from "./cursor-shared.js";
+import { modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
 import {
   classifyProviderError,
   toProviderStartupFatalError,
@@ -17,11 +17,13 @@ export async function runCursorTaster(
   const model = config.taster ?? config.cook;
   log(config, null, `taster (${modelLabel(model)}) running`);
   try {
-    const result = await Agent.prompt(prompt, {
-      apiKey: config.apiKey,
-      model,
-      local: { cwd: config.cwd, settingSources: [] },
-    });
+    const result = await withAgentDeadline(config, "taster", () =>
+      Agent.prompt(prompt, {
+        apiKey: config.apiKey,
+        model,
+        local: { cwd: config.cwd, settingSources: [] },
+      }),
+    );
     if (result.status === "error") {
       throw new Error(`taster run failed: ${result.result ?? result.id}`);
     }
