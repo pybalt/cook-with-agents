@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { assertSafeStepId, dishLayout } from "./layout.js";
+import { assertSafeStepId, dishLayout, realpathIsInside, resolveRealPath } from "./layout.js";
 
 export { assertSafeStepId } from "./layout.js";
 
@@ -41,16 +41,11 @@ export function ensureTreesRootDir(dishSessionDir: string): string {
 }
 
 export function isPathInsideDishSession(dishSessionDir: string, targetPath: string): boolean {
-  try {
-    assertPathInsideDishSession(dishSessionDir, targetPath);
-    return true;
-  } catch {
-    return false;
-  }
+  return realpathIsInside(resolve(dishSessionDir), targetPath, true);
 }
 
 export function normalizeForCompare(path: string): string {
-  let resolved = resolve(path).replace(/\\/g, "/");
+  let resolved = resolveRealPath(path).replace(/\\/g, "/");
   if (process.platform === "win32") {
     if (resolved.startsWith("//?/")) {
       resolved = resolved.slice(4);

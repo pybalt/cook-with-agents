@@ -37,8 +37,14 @@ export function resolveRealPath(path: string): string {
 }
 
 function normalizeRealPath(path: string): string {
-  const normalized = resolveRealPath(path).replace(/\\/g, "/");
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  let normalized = resolveRealPath(path).replace(/\\/g, "/");
+  if (process.platform === "win32") {
+    if (normalized.startsWith("//?/")) {
+      normalized = normalized.slice(4);
+    }
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
 }
 
 export function realpathIsInside(root: string, targetPath: string, allowEqual = true): boolean {
