@@ -22,6 +22,7 @@ import {
   removeChildWorktree,
   rollbackRankChildren,
   runGitOrThrow,
+  normalizeForCompare,
   worktreeHasGitMarker,
   classifyChildCandidateAgainstParent,
   deliverChildCandidate,
@@ -212,15 +213,21 @@ function runBranchHolderSelfcheck(git: GitRunner): void {
       "child worktree should not be created while its branch is held externally",
     );
 
-    let heldMessage = "";
+    let heldErr: WorktreeBranchHeldError | undefined;
     try {
       ensureChildWorktree(ctx, "outside", git);
     } catch (err) {
-      heldMessage = err instanceof Error ? err.message : String(err);
+      if (err instanceof WorktreeBranchHeldError) {
+        heldErr = err;
+      }
     }
+    if (!heldErr) {
+      throw new Error("worktree-lifecycle selfcheck failed: expected WorktreeBranchHeldError");
+    }
+    assert(heldErr.branch === outsideBranch, "branch-held error should name the branch");
     assert(
-      heldMessage.includes(outsideBranch) && heldMessage.includes(resolve(outsidePath)),
-      "branch-held error should name both the branch and the holding worktree",
+      normalizeForCompare(heldErr.holderPath) === normalizeForCompare(outsidePath),
+      "branch-held error should name the holding worktree",
     );
 
     const adoptBranch = childBranchName(ctx.sessionId, "adopt");
