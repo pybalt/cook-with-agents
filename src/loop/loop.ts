@@ -112,6 +112,7 @@ import {
   type ParallelCookOutcome,
 } from "./rank-parallel.js";
 import { handleWidth1CookOutcome, escalateMergeAuditFixAttempts } from "./width1-cook-outcome.js";
+import { startKeepAwakeForCommand, type KeepAwakeHandle } from "../os/keep-awake-lifecycle.js";
 
 const SIGNAL_EXIT_CODE = 130;
 const PLATING_CHECKPOINT_OUTPUT_LIMIT = 20_000;
@@ -1227,12 +1228,44 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       harnessLock.release();
     }
   };
+  let keepAwakeHandle: KeepAwakeHandle | null = null;
+  const releaseKeepAwake = (): void => {
+    try {
+      keepAwakeHandle?.release();
+    } catch {
+    }
+    keepAwakeHandle = null;
+  };
   try {
+    let session: SessionState | null = null;
+    let pendingKeepAwakeLogLine: string | undefined;
+
+    const flushPendingKeepAwakeLog = (): void => {
+      if (pendingKeepAwakeLogLine === undefined || session === null) {
+        return;
+      }
+      log(config, session, pendingKeepAwakeLogLine);
+      pendingKeepAwakeLogLine = undefined;
+    };
+
+    keepAwakeHandle = startKeepAwakeForCommand({
+      allowDisplaySleep: options.allowDisplaySleep,
+      reason: "cook dish loop",
+      log: (line) => {
+        if (session !== null) {
+          log(config, session, line);
+          return;
+        }
+        pendingKeepAwakeLogLine = line;
+      },
+    });
+
     if (options.resume && options.resumeSessionId) {
       setCurrentSessionId(config, options.resumeSessionId);
     }
 
-    let session = options.resume ? loadSession(config) : null;
+    session = options.resume ? loadSession(config) : null;
+    flushPendingKeepAwakeLog();
     let loopEntry: LoopEntry = "new-slice";
 
     if (session && !session.sourceCheckoutPath) {
@@ -1338,6 +1371,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         log(config, session, `clearing stale tickets from the rail (${deleted.length} dishes)`);
       }
       log(config, session, `opening the kitchen — dish ${session.sessionId}`);
+      flushPendingKeepAwakeLog();
     }
 
     if (session === null) {
@@ -1451,6 +1485,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
 
     const removeSignalHandlers = ports.installSignalHandlers({
       onForceExit: () => {
+        releaseKeepAwake();
         stopHeartbeatAndReleaseLock();
         process.exit(SIGNAL_EXIT_CODE);
       },
@@ -1714,6 +1749,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       }
     }
   } finally {
+    releaseKeepAwake();
     stopHeartbeatAndReleaseLock();
   }
 

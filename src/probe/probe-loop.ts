@@ -55,6 +55,7 @@ import {
 import type { ForagerSpec, ProbePhase, ProbeSessionState } from "../types/probe.js";
 import type { GrillConfig, GrillRunOptions } from "../types/types.js";
 import { accumulateSessionUsage } from "../types/usage.js";
+import { startKeepAwakeForCommand, type KeepAwakeHandle } from "../os/keep-awake-lifecycle.js";
 
 type ProbeTransportOutcome<T> =
   | { status: "ok"; value: T }
@@ -727,8 +728,40 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
     }
   };
 
+  let keepAwakeHandle: KeepAwakeHandle | null = null;
+  let pendingKeepAwakeLogLine: string | undefined;
+
+  const flushPendingKeepAwakeLog = (): void => {
+    if (pendingKeepAwakeLogLine === undefined || probe === null) {
+      return;
+    }
+    logProbe(config, probe, pendingKeepAwakeLogLine);
+    pendingKeepAwakeLogLine = undefined;
+  };
+
+  const releaseKeepAwake = (): void => {
+    try {
+      keepAwakeHandle?.release();
+    } catch {
+    }
+    keepAwakeHandle = null;
+  };
+
+  keepAwakeHandle = startKeepAwakeForCommand({
+    allowDisplaySleep: options.allowDisplaySleep,
+    reason: "cook probe loop",
+    log: (line) => {
+      if (probe !== null) {
+        logProbe(config, probe, line);
+        return;
+      }
+      pendingKeepAwakeLogLine = line;
+    },
+  });
+
   const removeSignalHandlers = installSignalHandlers({
     onForceExit: () => {
+      releaseKeepAwake();
       stopHeartbeatAndReleaseLock();
       process.exit(PROBE_SIGNAL_EXIT_CODE);
     },
@@ -748,6 +781,7 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
         } catch {
         }
       }
+      releaseKeepAwake();
       stopHeartbeatAndReleaseLock();
       process.exit(PROBE_SIGNAL_EXIT_CODE);
     },
@@ -795,6 +829,7 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
       }
       logProbe(config, probe, `opening recon — probe ${probe.probeId}`);
     }
+    flushPendingKeepAwakeLog();
 
     if (!probe.sourceCheckoutPath) {
       probe.sourceCheckoutPath = resolve(config.cwd);
@@ -899,6 +934,7 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
     throw err;
   } finally {
     removeSignalHandlers();
+    releaseKeepAwake();
     stopHeartbeatAndReleaseLock();
   }
 }
