@@ -148,7 +148,8 @@ export type GrillCommand =
   | "wait"
   | "integrate"
   | "investigate"
-  | "probes";
+  | "probes"
+  | "ui";
 
 export interface GrillRunOptions extends GrillConfig {
   command: GrillCommand;
@@ -161,6 +162,9 @@ export interface GrillRunOptions extends GrillConfig {
   statusKind?: "dish" | "probe";
   force: boolean;
   dryRun: boolean;
+  allowDisplaySleep?: boolean;
+  uiPort?: number;
+  uiOpen?: boolean;
   spec: string;
   ports?: LoopPorts;
   rankWidth1Deps?: import("../loop/rank-width1.js").RankWidth1Deps;

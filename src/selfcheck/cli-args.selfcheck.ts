@@ -124,6 +124,22 @@ function runCliArgsSelfcheck(): void {
     rmSync(defaultDir, { recursive: true, force: true });
   }
 
+  const uiConfigDir = mkdtempSync(join(tmpdir(), "cook-ui-selfcheck-"));
+  try {
+    const uiCfg = loadConfig(["ui", "--cwd", uiConfigDir]);
+    assert(uiCfg.command === "ui", "loadConfig ui should resolve command");
+    assert(uiCfg.apiKey === "", "ui should not require CURSOR_API_KEY");
+    const uiPortCfg = loadConfig(["ui", "--port", "4500", "--cwd", uiConfigDir]);
+    assert(uiPortCfg.uiPort === 4500, "loadConfig ui should resolve --port");
+    assert(uiPortCfg.uiOpen !== false, "loadConfig ui should default uiOpen");
+    const uiNoOpenCfg = loadConfig(["ui", "--no-open", "--cwd", uiConfigDir]);
+    assert(uiNoOpenCfg.uiOpen === false, "loadConfig ui should resolve --no-open");
+    const uiAllowCfg = loadConfig(["ui", "--allow-display-sleep", "--cwd", uiConfigDir]);
+    assert(uiAllowCfg.allowDisplaySleep === true, "loadConfig ui should resolve --allow-display-sleep");
+  } finally {
+    rmSync(uiConfigDir, { recursive: true, force: true });
+  }
+
   const multiToken = parseArgs([
     "spec",
     "--test",
@@ -357,6 +373,34 @@ function runCliArgsSelfcheck(): void {
   const statusCmd = parseArgs(["--cwd", ".", "status"]);
   assert(statusCmd.command === "status", "status should be parsed as command");
   assert(statusCmd.cwd === resolve("."), "status command should honor --cwd");
+
+  const uiCmd = parseArgs(["ui"]);
+  assert(uiCmd.command === "ui", "ui should be parsed as command");
+  assert(uiCmd.spec === "", "ui command should not populate spec");
+  assert(uiCmd.uiPort === undefined, "ui without --port should leave uiPort unset");
+
+  const uiPortCmd = parseArgs(["ui", "--port", "4321"]);
+  assert(uiPortCmd.uiPort === 4321, "ui --port should parse value");
+  assert(uiPortCmd.uiOpen, "ui --port should keep uiOpen default true");
+
+  const uiNoOpenCmd = parseArgs(["ui", "--no-open"]);
+  assert(uiNoOpenCmd.uiOpen === false, "ui --no-open should set uiOpen false");
+
+  const uiAllowCmd = parseArgs(["ui", "--allow-display-sleep"]);
+  assert(uiAllowCmd.allowDisplaySleep === true, "ui --allow-display-sleep should set flag");
+  assert(parseArgs(["ui"]).allowDisplaySleep === false, "ui default allowDisplaySleep false");
+
+  let invalidPortThrew = false;
+  try {
+    parseArgs(["ui", "--port", "0"]);
+  } catch (err) {
+    invalidPortThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--port must be an integer"),
+      `invalid --port should throw, got ${String(err)}`,
+    );
+  }
+  assert(invalidPortThrew, "invalid --port should throw");
 
   const resumeId = parseArgs(["--resume", "20260101T000000Z-aaaa"]);
   assert(resumeId.resume, "--resume should set resume flag");
@@ -612,6 +656,7 @@ function runCliArgsSelfcheck(): void {
     ["probes", ["probes", "extra"]],
     ["dishes", ["dishes", "extra"]],
     ["status", ["status", "extra"]],
+    ["ui", ["ui", "extra"]],
   ] as const) {
     let unexpectedThrew = false;
     try {
@@ -722,6 +767,55 @@ function runCliArgsSelfcheck(): void {
     assert(helpCfg.help, "--help should work even with a malformed config file");
   } finally {
     rmSync(malformedDir, { recursive: true, force: true });
+  }
+
+  const envAllowDir = mkdtempSync(join(tmpdir(), "cook-env-allow-display-sleep-"));
+  try {
+    const prevAllowEnv = process.env.COOK_ALLOW_DISPLAY_SLEEP;
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "1";
+    try {
+      const envCfg = loadConfig(["ui", "--cwd", envAllowDir]);
+      assert(envCfg.allowDisplaySleep === true, "COOK_ALLOW_DISPLAY_SLEEP=1 should set allowDisplaySleep");
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "YES";
+    try {
+      const envYesCfg = loadConfig(["ui", "--cwd", envAllowDir]);
+      assert(
+        envYesCfg.allowDisplaySleep === true,
+        "COOK_ALLOW_DISPLAY_SLEEP=yes (case-insensitive) should set allowDisplaySleep",
+      );
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+
+    process.env.CURSOR_API_KEY = "test-key";
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "true";
+    try {
+      const runEnvCfg = loadConfig(["spec", "--cwd", envAllowDir]);
+      assert(
+        runEnvCfg.allowDisplaySleep === true,
+        "COOK_ALLOW_DISPLAY_SLEEP=true should forward allowDisplaySleep on run path",
+      );
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+  } finally {
+    rmSync(envAllowDir, { recursive: true, force: true });
   }
 }
 

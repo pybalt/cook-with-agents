@@ -10,6 +10,17 @@ import type {
   PlatingCourseSpec,
 } from "../types/types.js";
 
+function parseAllowDisplaySleepFromEnv(): boolean {
+  const raw = process.env.COOK_ALLOW_DISPLAY_SLEEP;
+  if (raw === undefined || raw === "") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function resolveAllowDisplaySleep(parsedFlag: boolean): boolean {
+  return parsedFlag || parseAllowDisplaySleepFromEnv();
+}
+
 interface FileConfig {
   chef?: ModelConfig;
   cook?: ModelConfig;
@@ -216,6 +227,9 @@ export function parseArgs(argv: string[]): {
   statusKind?: "dish" | "probe";
   force: boolean;
   dryRun: boolean;
+  uiPort?: number;
+  uiOpen: boolean;
+  allowDisplaySleep: boolean;
   help: boolean;
 } {
   let command: GrillCommand = "run";
@@ -238,6 +252,9 @@ export function parseArgs(argv: string[]): {
   let statusKind: "dish" | "probe" | undefined;
   let force = false;
   let dryRun = false;
+  let uiPort: number | undefined;
+  let uiOpen = true;
+  let allowDisplaySleep = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -332,6 +349,20 @@ export function parseArgs(argv: string[]): {
       case "--dry-run":
         dryRun = true;
         break;
+      case "--port": {
+        const value = Number(argv[++i]);
+        if (!Number.isInteger(value) || value < 1 || value > 65535) {
+          throw new Error("--port must be an integer between 1 and 65535");
+        }
+        uiPort = value;
+        break;
+      }
+      case "--no-open":
+        uiOpen = false;
+        break;
+      case "--allow-display-sleep":
+        allowDisplaySleep = true;
+        break;
       case "--takeover-stale":
         takeoverStale = true;
         break;
@@ -347,7 +378,8 @@ export function parseArgs(argv: string[]): {
             arg === "wait" ||
             arg === "integrate" ||
             arg === "investigate" ||
-            arg === "probes")
+            arg === "probes" ||
+            arg === "ui")
         ) {
           command = arg === "sessions" ? "dishes" : arg;
           if (
@@ -369,7 +401,8 @@ export function parseArgs(argv: string[]): {
         if (
           command === "dishes" ||
           command === "probes" ||
-          command === "status"
+          command === "status" ||
+          command === "ui"
         ) {
           throw new Error(`cook ${command}: unexpected argument "${arg}"`);
         }
@@ -398,6 +431,9 @@ export function parseArgs(argv: string[]): {
     statusKind,
     force,
     dryRun,
+    uiPort,
+    uiOpen,
+    allowDisplaySleep,
     help,
   };
 }
@@ -686,6 +722,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       resume: true,
       force: false,
       dryRun: false,
+      allowDisplaySleep: false,
       help: true,
       spec: "",
     };
@@ -695,7 +732,12 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
   const kitchenDir = fileConfig.kitchenDir ?? ".kitchen";
   assertKitchenDirContained(parsed.cwd, kitchenDir);
 
-  if (parsed.command === "dishes" || parsed.command === "status" || parsed.command === "probes") {
+  if (
+    parsed.command === "dishes" ||
+    parsed.command === "status" ||
+    parsed.command === "probes" ||
+    parsed.command === "ui"
+  ) {
     return {
       ...defaultConfig(parsed.cwd),
       command: parsed.command,
@@ -708,6 +750,9 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       help: false,
       spec: "",
       apiKey: "",
+      uiPort: parsed.uiPort,
+      uiOpen: parsed.uiOpen,
+      allowDisplaySleep: resolveAllowDisplaySleep(parsed.allowDisplaySleep),
     };
   }
 
@@ -791,6 +836,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       dryRun: false,
       help: false,
       spec: "",
+      allowDisplaySleep: resolveAllowDisplaySleep(parsed.allowDisplaySleep),
     };
   }
 
@@ -881,6 +927,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       dryRun: parsed.dryRun,
       help: false,
       spec: brief,
+      allowDisplaySleep: resolveAllowDisplaySleep(parsed.allowDisplaySleep),
     };
   }
 
@@ -978,6 +1025,7 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
     dryRun: parsed.dryRun,
     help: false,
     spec,
+    allowDisplaySleep: resolveAllowDisplaySleep(parsed.allowDisplaySleep),
   };
 }
 
@@ -1056,6 +1104,7 @@ Usage:
   cook investigate --brief-file <path> [options]
   cook investigate --resume [probeId] [options]
   cook probes [options]
+  cook ui [options]
 
 Options:
       --spec-file <path>                 Read the spec from a file (.md or plain text)
@@ -1092,6 +1141,9 @@ Options:
                                          lock (default: false).
       --dish                           status: show the CURRENT dish summary
       --probe                          status: show the CURRENT_PROBE summary
+      --port <n>                       ui: dashboard port (default: 4200)
+      --no-open                        ui: do not open the browser automatically
+      --allow-display-sleep            allow display sleep; still block system sleep/hibernate
   -h, --help
 
 Plating commands (--test / config testCommand / testCommands):
@@ -1157,6 +1209,21 @@ Probes:
                      With no flag, status picks the most recently updated of CURRENT
                      and CURRENT_PROBE.
 
+UI:
+  cook ui            Serve a local web dashboard (default http://127.0.0.1:4200) that
+                     watches the kitchen under --cwd: live agent thoughts and tool
+                     calls per chef/cook/taster/forager, the step each cook is on,
+                     commits made by every agent, and a kitchen activity feed.
+                     Read-only — it never touches dishes, probes, or worktrees.
+                     Updates stream over SSE; CURSOR_API_KEY is not required.
+                     Long-lived commands (run, investigate, wait, ui) inhibit OS
+                     sleep/hibernate and display blanking while the process lives.
+      --port <n>     Port for the dashboard server (default: 4200)
+      --no-open      Do not open the dashboard in a browser automatically
+      --allow-display-sleep
+                     Keep system awake but allow the display to blank
+                     (also COOK_ALLOW_DISPLAY_SLEEP=1)
+
 Process lock:
   Only one cook process may write kitchen state. An exclusive lock on
   .kitchen/kitchen.lock (under --cwd) is held for the run as kitchen.lock v2 JSON
@@ -1177,6 +1244,7 @@ Environment:
                                          dishes, probes, or status). Also required for
                                          cook wait when resuming a non-terminal dish.
                                          Set in the environment; never commit this value.
+  COOK_ALLOW_DISPLAY_SLEEP               When 1/true/yes, same as --allow-display-sleep.
 
 Agent providers:
   Agent backends are pluggable via optional config key provider (default: cursor).
