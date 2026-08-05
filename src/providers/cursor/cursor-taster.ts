@@ -2,7 +2,7 @@ import { Agent } from "@cursor/sdk";
 import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { AgentRunHooks } from "../../agents/hooks.js";
-import { modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
+import { emitPromptResultEvents, modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
 import {
   classifyProviderError,
   toProviderStartupFatalError,
@@ -27,6 +27,7 @@ export async function runCursorTaster(
     if (result.status === "error") {
       throw new Error(`taster run failed: ${result.result ?? result.id}`);
     }
+    emitPromptResultEvents("taster", result, hooks);
     recordUsage(config, "taster", result, hooks);
     return result.result ?? "";
   } catch (err) {

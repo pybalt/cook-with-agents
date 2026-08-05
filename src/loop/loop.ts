@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import type { GrillConfig, GrillRunOptions, SessionState, TestResult } from "../types/types.js";
 import { createAgentProvider } from "../agents/create-agent-provider.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
-import type { AgentRunHooks } from "../agents/hooks.js";
+import { withEventContext, type AgentRunHooks } from "../agents/hooks.js";
+import { appendDishEvent, dishEventSink } from "../kitchen/events.js";
 import type { CookPort, CreateCookParams, LoopPorts } from "./loop-ports.js";
 import { adaptCookSessionPort } from "./cook-port-adapter.js";
 import {
@@ -1365,17 +1366,31 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
     const parentPlatingConfig = configWithCwd(config, parentPath);
     log(config, session, `parent worktree ready at ${parentPath}`);
 
+    const emitAgentEvent = dishEventSink(config, session.sessionId, () => ({
+      phase: session.phase,
+    }));
     const agentHooks: AgentRunHooks = {
       onUsage: (role, usage) => {
         if (!usage) return;
         session.usage = accumulateSessionUsage(session.usage, role, usage);
         saveSession(config, session);
       },
+      onEvent: emitAgentEvent,
     };
 
     const rankDepsWithShutdown: RankWidth1Deps = {
       ...rankDeps,
       isShutdownRequested: isShutdownOrLockLost,
+      onStepCommits:
+        rankDeps.onStepCommits ??
+        ((stepId, commits) =>
+          appendDishEvent(config, session.sessionId, {
+            kind: "commits",
+            role: "cook",
+            stepId,
+            phase: session.phase,
+            commits,
+          })),
       mergeAudit:
         rankDeps.mergeAudit ??
         createChefMergeAuditPorts(
@@ -1415,7 +1430,7 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
           }
           saveSession(config, session);
         },
-        hooks: agentHooks,
+        hooks: withEventContext(agentHooks, { stepId }),
       });
       const wrapper: CookPort = {
         agentId: childCook.agentId,

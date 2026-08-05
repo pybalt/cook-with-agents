@@ -2,7 +2,7 @@ import { Agent } from "@cursor/sdk";
 import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { AgentRunHooks } from "../../agents/hooks.js";
-import { modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
+import { emitPromptResultEvents, modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
 import {
   classifyProviderError,
   toChefStartupFatalError,
@@ -26,6 +26,7 @@ export async function runCursorChef(
     if (result.status === "error") {
       throw new Error(`chef run failed: ${result.result ?? result.id}`);
     }
+    emitPromptResultEvents("chef", result, hooks);
     recordUsage(config, "chef", result, hooks);
     return result.result ?? "";
   } catch (err) {

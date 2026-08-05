@@ -43,11 +43,14 @@ import {
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
   WorktreeRebaseConflictError,
+  listChildStepCommits,
+  parentBranchName,
   type ChildWorktreeRef,
   type ParentWorktreeRef,
   type WorktreeContext,
 } from "../kitchen/worktrees/index.js";
 import { readParentHeadSha } from "../plating/plating-checkpoint.js";
+import type { StepCommit } from "../kitchen/events.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
 import type { CookPort } from "./loop-ports.js";
@@ -87,6 +90,7 @@ export interface RankParallelDeps {
   worktrees?: WorktreeLifecyclePorts;
   mergeAudit?: MergeAuditPorts;
   isShutdownRequested?: () => boolean;
+  onStepCommits?: (stepId: string, commits: StepCommit[]) => void;
 }
 
 export type RankWidth1Deps = RankParallelDeps;
@@ -799,12 +803,29 @@ async function runCookSendInChild(
   return { type: "send-done", stepId, childPath };
 }
 
+function emitStepCommits(
+  deps: RankParallelDeps,
+  session: SessionState,
+  stepId: string,
+  childPath: string,
+): void {
+  if (!deps.onStepCommits) return;
+  try {
+    const commits = listChildStepCommits(childPath, parentBranchName(session.sessionId));
+    if (commits.length > 0) {
+      deps.onStepCommits(stepId, commits);
+    }
+  } catch {
+  }
+}
+
 async function finalizeCookInChild(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepId: string,
   childPath: string,
   logLabel: "implement" | "fix",
+  deps: RankParallelDeps = {},
 ): Promise<CookPreface> {
   try {
     commitChildWorktreeIfDirty(childPath, stepId);
@@ -819,6 +840,8 @@ async function finalizeCookInChild(
       return { type: "cook-failed" as const, stepId, detail };
     });
   }
+
+  emitStepCommits(deps, session, stepId, childPath);
 
   return enqueueWorktreeOp(session.sessionId, async () => {
     recordCookedRankStep(session, stepId);
@@ -1210,6 +1233,7 @@ async function runParallelCooks(
               sendOutcome.stepId,
               sendOutcome.childPath,
               logLabel,
+              deps,
             ),
           ),
       );
@@ -1251,6 +1275,7 @@ async function runParallelCooks(
         sendOutcome.stepId,
         sendOutcome.childPath,
         logLabel,
+        deps,
       );
     }),
   );

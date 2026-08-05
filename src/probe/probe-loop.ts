@@ -2,7 +2,8 @@ import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "no
 import { resolve } from "node:path";
 import { ProviderFatalError, RecoverableSessionError } from "../agents/errors.js";
 import { createAgentProvider } from "../agents/create-agent-provider.js";
-import type { AgentRunHooks } from "../agents/hooks.js";
+import { withEventContext, type AgentRunHooks } from "../agents/hooks.js";
+import { probeEventSink } from "../kitchen/events.js";
 import {
   acquireHarnessLock,
   HEARTBEAT_INTERVAL_MS,
@@ -658,7 +659,7 @@ export function createDefaultProbeLoopPorts(
             source: input.spec.source,
             prompt: input.prompt,
             cwd: input.cwd,
-            hooks,
+            hooks: withEventContext(hooks, { angleId: input.spec.id }),
           }),
       );
       if (foragerResult.status === "exhausted") {
@@ -754,12 +755,17 @@ export async function runProbeLoop(options: ProbeLoopRunOptions): Promise<number
 
   try {
     if (!ports) {
+      const emitProbeEvent = (event: Parameters<NonNullable<AgentRunHooks["onEvent"]>>[0]) => {
+        if (!probe) return;
+        probeEventSink(config, probe.probeId, () => ({ phase: probe!.phase }))(event);
+      };
       const agentHooks: AgentRunHooks = {
         onUsage: (role, usage) => {
           if (!usage || !probe) return;
           probe.usage = accumulateSessionUsage(probe.usage, role, usage);
           saveProbe(config, probe);
         },
+        onEvent: emitProbeEvent,
       };
       ports = createDefaultProbeLoopPorts(config, () => probe!, agentHooks);
     }

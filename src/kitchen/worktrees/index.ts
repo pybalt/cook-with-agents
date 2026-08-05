@@ -71,6 +71,12 @@ export {
   commitWorktreeIfDirty,
 } from "./child-commit.js";
 export {
+  isHarnessAuthoredCommit,
+  listChildStepCommits,
+  listCommitsSinceBase,
+  parseCommitLog,
+} from "./step-commits.js";
+export {
   classifyChildCandidateAgainstParent,
   deliverChildCandidate,
   deliverChildCandidateWithDefaultGit,

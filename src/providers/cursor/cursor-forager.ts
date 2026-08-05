@@ -4,7 +4,7 @@ import type { GrillConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import type { ForagerRunParams } from "../../agents/provider.js";
 import type { AgentRole } from "../../types/usage.js";
-import { modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
+import { emitPromptResultEvents, modelLabel, recordUsage, withAgentDeadline } from "./cursor-shared.js";
 import {
   classifyProviderError,
   formatAgentRunFailure,
@@ -32,6 +32,7 @@ export async function runCursorForager(
     if (result.status === "cancelled") {
       throw new ProviderFatalError(formatAgentRunFailure("forager", result, "cancelled"));
     }
+    emitPromptResultEvents("forager", result, params.hooks);
     recordUsage(config, "forager" as AgentRole, result, params.hooks);
     const output = result.result ?? "";
     if (!output.trim()) {
