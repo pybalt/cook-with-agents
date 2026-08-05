@@ -49,9 +49,17 @@ export function renderDashboardHtml(): string {
     margin-top: 4px; font-size: 11px; color: var(--text-faint);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  #conn { font-size: 11px; margin-top: 6px; }
+  #conn-block { margin-top: 6px; }
+  #conn { font-size: 11px; }
   #conn.live { color: var(--green); }
   #conn.off { color: var(--red); }
+  #awake-status { font-size: 11px; margin-top: 4px; color: var(--text-dim); }
+  #awake-status.ok { color: var(--text-dim); }
+  #awake-status.warn { color: var(--amber); opacity: 0.92; }
+  #awake-worker {
+    font-size: 10px; color: var(--text-faint); margin-top: 2px;
+    font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   #session-list { flex: 1; overflow-y: auto; padding: 8px; }
   .side-section {
     font-size: 10px; text-transform: uppercase; letter-spacing: 1.2px;
@@ -105,9 +113,46 @@ export function renderDashboardHtml(): string {
   }
   .agent-name { font-size: 12px; font-weight: 600; }
   .agent-sub { font-size: 10.5px; color: var(--text-dim); font-family: var(--mono); margin-top: 2px; }
-  .agent-kind {
+  .agent-live-badge {
     display: inline-block; margin-top: 4px; font-size: 10px; color: var(--amber);
     font-family: var(--mono); padding: 1px 6px; border: 1px solid var(--amber-dim); border-radius: 4px;
+    max-width: 140px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .agent-card.live-thinking .agent-icon {
+    animation: icon-shimmer 2.4s ease-in-out infinite;
+  }
+  .agent-card.live-tool_call .agent-icon {
+    animation: icon-spin 1.1s linear infinite;
+  }
+  .agent-card.live-assistant .agent-icon {
+    animation: icon-glow 1.6s ease-in-out 1;
+  }
+  .agent-card.live-commits .agent-icon {
+    animation: icon-bounce 0.9s ease-in-out infinite;
+  }
+  .agent-card.live-status .agent-icon,
+  .agent-card.live-other .agent-icon {
+    animation: icon-pulse 2s ease-in-out infinite;
+  }
+  @keyframes icon-shimmer {
+    0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ring, var(--amber)) 35%, transparent); }
+    50% { box-shadow: 0 0 10px 3px color-mix(in srgb, var(--ring, var(--amber)) 55%, transparent); }
+  }
+  @keyframes icon-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes icon-glow {
+    0%, 100% { filter: brightness(1); }
+    40% { filter: brightness(1.4); }
+  }
+  @keyframes icon-bounce {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-4px); }
+  }
+  @keyframes icon-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .agent-card[class*="live-"] .agent-icon { animation: none !important; }
   }
   #workspace { flex: 1; display: grid; grid-template-columns: 300px 1fr; min-height: 0; }
   #steps-panel { border-right: 1px solid var(--border); overflow-y: auto; padding: 14px; background: var(--bg-panel); }
@@ -174,7 +219,11 @@ export function renderDashboardHtml(): string {
     <div id="brand">
       <h1><span class="flame">\u{1F525}</span>Kitchen Pass</h1>
       <div class="cwd" id="cwd"></div>
-      <div id="conn" class="off">connecting…</div>
+      <div id="conn-block">
+        <div id="conn" class="off">connecting…</div>
+        <div id="awake-status"></div>
+        <div id="awake-worker"></div>
+      </div>
     </div>
     <div id="session-list"></div>
   </aside>
@@ -193,6 +242,7 @@ export function renderDashboardHtml(): string {
 <script>
 (function () {
   var ROLE_ICONS = { chef: '\u{1F468}\u{200D}\u{1F373}', cook: '\u{1F373}', taster: '\u{1F445}', forager: '\u{1F9ED}', burner: '\u{1F525}' };
+  var LIVE_WINDOW_MS = 20000;
   var state = { snapshot: null, selectedId: null, selectedKind: null, tab: 'chat' };
 
   function esc(s) {
@@ -254,13 +304,105 @@ export function renderDashboardHtml(): string {
     return 'Forager · ' + (agent.angleId || '');
   }
 
-  function agentKindLabel(agent) {
-    if (!agent.lastKind) return 'idle';
-    if (agent.lastKind === 'tool_call') return agent.lastToolName || 'tool_call';
-    return agent.lastKind;
+  function agentEventKey(ev) {
+    if (!ev || !ev.role) return '';
+    if (ev.agentId) return ev.agentId;
+    var parts = [ev.role];
+    if (ev.stepId) parts.push('step:' + ev.stepId);
+    if (ev.angleId) parts.push('angle:' + ev.angleId);
+    return parts.join(':');
+  }
+
+  function isAgentLive(agent) {
+    if (!agent || !agent.lastEventTs) return false;
+    var t = new Date(agent.lastEventTs).getTime();
+    return t > 0 && (Date.now() - t) < LIVE_WINDOW_MS;
+  }
+
+  function agentLiveClass(agent) {
+    if (!isAgentLive(agent)) return 'idle';
+    var kind = agent.lastKind || 'other';
+    if (kind !== 'thinking' && kind !== 'tool_call' && kind !== 'assistant' && kind !== 'commits' && kind !== 'status') {
+      return 'live-other';
+    }
+    return 'live-' + kind;
+  }
+
+  function agentLiveBadgeText(agent) {
+    if (!isAgentLive(agent) || !agent.lastKind) return '';
+    if (agent.lastKind === 'thinking') return 'thinking\u2026';
+    if (agent.lastKind === 'tool_call') return agent.lastToolName || 'tool';
+    if (agent.lastKind === 'assistant') return 'speaking\u2026';
+    if (agent.lastKind === 'commits') return 'shipping\u2026';
+    return '';
+  }
+
+  function awakeStatusLabel(keepAwake) {
+    if (!keepAwake || !keepAwake.ok) return { text: 'awake: off', cls: 'warn' };
+    if (keepAwake.display) return { text: 'awake: on \u00b7 display not allowed', cls: 'ok' };
+    return { text: 'awake: on \u00b7 display allowed', cls: 'ok' };
+  }
+
+  function workerKeepAwakeLine(runLog) {
+    if (!runLog || !runLog.length) return '';
+    for (var i = runLog.length - 1; i >= 0; i--) {
+      var line = runLog[i];
+      var idx = line.indexOf('keep-awake:');
+      if (idx >= 0) return line.slice(idx).trim();
+    }
+    return '';
+  }
+
+  function breakAfterSentences(text) {
+    if (!text) return '';
+    return text.replace(/([.!?])(?=\\s|$)/g, '$1\\n');
+  }
+
+  function coalesceConversationEvents(events) {
+    var out = [];
+    var i = 0;
+    while (i < events.length) {
+      var ev = events[i];
+      if (ev.kind === 'thinking' || ev.kind === 'assistant') {
+        var key = agentEventKey(ev);
+        var merged = Object.assign({}, ev);
+        var parts = [ev.text || ''];
+        var j = i + 1;
+        while (j < events.length) {
+          var next = events[j];
+          if (next.kind !== 'thinking' && next.kind !== 'assistant') break;
+          if (agentEventKey(next) !== key) break;
+          parts.push(next.text || '');
+          j++;
+        }
+        merged.text = parts.join('');
+        out.push(merged);
+        i = j;
+      } else {
+        out.push(ev);
+        i++;
+      }
+    }
+    return out;
   }
 
   function el(id) { return document.getElementById(id); }
+
+  function renderAwakeStatus() {
+    var snap = state.snapshot;
+    var statusEl = el('awake-status');
+    var workerEl = el('awake-worker');
+    if (!snap || !statusEl) return;
+    var label = awakeStatusLabel(snap.keepAwake);
+    statusEl.textContent = label.text;
+    statusEl.className = label.cls;
+    var session = currentSession();
+    var worker = session ? workerKeepAwakeLine(session.runLog) : '';
+    if (workerEl) {
+      workerEl.textContent = worker;
+      workerEl.style.display = worker ? 'block' : 'none';
+    }
+  }
 
   function renderSidebar() {
     var snap = state.snapshot;
@@ -326,11 +468,13 @@ export function renderDashboardHtml(): string {
     sorted.forEach(function (a) {
       var icon = ROLE_ICONS[a.role] || '\u{1F916}';
       var hue = hueFor(a.key);
-      html += '<div class="agent-card">' +
+      var liveCls = agentLiveClass(a);
+      var badge = agentLiveBadgeText(a);
+      html += '<div class="agent-card ' + esc(liveCls) + '">' +
         '<span class="agent-icon" style="--ring:hsl(' + hue + ',65%,55%)">' + icon + '</span>' +
         '<span><span class="agent-name">' + esc(agentDisplayName(a)) + '</span>' +
         '<div class="agent-sub">' + (a.lastEventTs ? esc(fmtAgo(a.lastEventTs)) : 'no events') + ' · ' + a.eventCount + ' events</div>' +
-        '<span class="agent-kind">' + esc(agentKindLabel(a)) + '</span>' +
+        (badge ? '<span class="agent-live-badge">' + esc(badge) + '</span>' : '') +
         '</span></div>';
     });
     row.innerHTML = html;
@@ -396,10 +540,10 @@ export function renderDashboardHtml(): string {
     var head = '<div class="msg-head"><span>' + esc(when) + '</span>' +
       (ev.phase ? '<span class="badge ' + esc(ev.phase) + '">' + esc(ev.phase) + '</span>' : '') + '</div>';
     if (ev.kind === 'thinking') {
-      return '<div class="msg msg-thinking">' + head + '<div class="msg-body">\u{1F4AD} ' + esc(ev.text || '') + '</div></div>';
+      return '<div class="msg msg-thinking">' + head + '<div class="msg-body">\u{1F4AD} ' + esc(breakAfterSentences(ev.text || '')) + '</div></div>';
     }
     if (ev.kind === 'assistant') {
-      return '<div class="msg msg-assistant">' + head + '<div class="msg-body">' + esc(ev.text || '') + '</div></div>';
+      return '<div class="msg msg-assistant">' + head + '<div class="msg-body">' + esc(breakAfterSentences(ev.text || '')) + '</div></div>';
     }
     if (ev.kind === 'tool_call') {
       return '<div class="msg msg-tool">' + head + '<div class="msg-body">\u{1F527} ' + esc(ev.toolName || 'tool') + ' — ' + esc(ev.toolStatus || '') + '</div></div>';
@@ -420,7 +564,7 @@ export function renderDashboardHtml(): string {
     if (session.events.length === 0) {
       html = '<div class="empty-note">No events yet — thoughts, messages and tool calls appear here as agents work.</div>';
     } else {
-      session.events.forEach(function (ev) { html += renderEventMessage(ev); });
+      coalesceConversationEvents(session.events).forEach(function (ev) { html += renderEventMessage(ev); });
     }
     body.innerHTML = html;
     body.scrollTop = body.scrollHeight;
@@ -454,6 +598,7 @@ export function renderDashboardHtml(): string {
   function render() {
     var session = currentSession();
     renderSidebar();
+    renderAwakeStatus();
     if (!session) {
       el('header').innerHTML = '';
       el('agents-row').innerHTML = '';
@@ -496,6 +641,13 @@ export function renderDashboardHtml(): string {
     .catch(function () { });
 
   connect();
+
+  setInterval(function () {
+    if (!state.snapshot) return;
+    renderAwakeStatus();
+    var session = currentSession();
+    if (session) renderAgents(session);
+  }, 5000);
 })();
 </script>
 </body>
