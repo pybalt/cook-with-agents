@@ -32,6 +32,7 @@ import {
   runGitBestEffort,
   worktreeHasGitMarker,
 } from "../kitchen/worktrees/index.js";
+import type { KeepAwakeStatus } from "../os/keep-awake.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { renderDashboardHtml } from "./dashboard.js";
 
@@ -102,6 +103,23 @@ export interface UiSnapshot {
   cwd: string;
   dishes: UiDishSnapshot[];
   probes: UiProbeSnapshot[];
+  keepAwake: KeepAwakeStatus;
+}
+
+export type UiKitchenSnapshot = Omit<UiSnapshot, "keepAwake">;
+
+type KeepAwakeSource = KeepAwakeStatus | (() => KeepAwakeStatus);
+
+function resolveKeepAwakeStatus(source: KeepAwakeSource): KeepAwakeStatus {
+  return typeof source === "function" ? source() : source;
+}
+
+function withKeepAwake(kitchen: UiKitchenSnapshot, keepAwake: KeepAwakeSource): UiSnapshot {
+  return { ...kitchen, keepAwake: resolveKeepAwakeStatus(keepAwake) };
+}
+
+function emptyKitchenSnapshot(config: GrillConfig): UiKitchenSnapshot {
+  return { generatedAt: new Date().toISOString(), cwd: config.cwd, dishes: [], probes: [] };
 }
 
 function readTailLines(path: string, maxLines: number): string[] {
@@ -398,7 +416,7 @@ function buildProbeSnapshot(
   };
 }
 
-export function buildUiSnapshot(config: GrillConfig): UiSnapshot {
+export function buildUiSnapshot(config: GrillConfig): UiKitchenSnapshot {
   let git: ReturnType<typeof createProcessGitRunner>;
   try {
     git = createProcessGitRunner();
@@ -529,10 +547,11 @@ export function startUiServer(
   config: GrillConfig,
   requestedPort: number,
   maxPortAttempts = 20,
+  keepAwake: KeepAwakeSource,
 ): Promise<UiServerHandle> {
   const sseClients = new Set<ServerResponse>();
   let lastVersion: string | null = null;
-  let lastSnapshot: UiSnapshot | null = null;
+  let lastKitchenSnapshot: UiKitchenSnapshot | null = null;
 
   const pushSnapshot = (): void => {
     if (sseClients.size === 0) return;
@@ -544,13 +563,14 @@ export function startUiServer(
     }
     if (version === lastVersion) return;
     lastVersion = version;
-    let snapshot: UiSnapshot;
+    let kitchen: UiKitchenSnapshot;
     try {
-      snapshot = buildUiSnapshot(config);
+      kitchen = buildUiSnapshot(config);
     } catch {
       return;
     }
-    lastSnapshot = snapshot;
+    lastKitchenSnapshot = kitchen;
+    const snapshot = withKeepAwake(kitchen, keepAwake);
     const payload = `event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`;
     for (const client of sseClients) {
       try {
@@ -582,14 +602,14 @@ export function startUiServer(
         return;
       }
       if (url.pathname === "/api/snapshot") {
-        let snapshot: UiSnapshot;
+        let kitchen: UiKitchenSnapshot;
         try {
-          snapshot = lastSnapshot ?? buildUiSnapshot(config);
+          kitchen = lastKitchenSnapshot ?? buildUiSnapshot(config);
         } catch {
-          snapshot = { generatedAt: new Date().toISOString(), cwd: config.cwd, dishes: [], probes: [] };
+          kitchen = emptyKitchenSnapshot(config);
         }
-        lastSnapshot = snapshot;
-        sendJson(res, 200, snapshot);
+        lastKitchenSnapshot = kitchen;
+        sendJson(res, 200, withKeepAwake(kitchen, keepAwake));
         return;
       }
       if (url.pathname === "/api/events") {
@@ -598,13 +618,14 @@ export function startUiServer(
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
         });
-        let snapshot: UiSnapshot;
+        let kitchen: UiKitchenSnapshot;
         try {
-          snapshot = lastSnapshot ?? buildUiSnapshot(config);
+          kitchen = lastKitchenSnapshot ?? buildUiSnapshot(config);
         } catch {
-          snapshot = { generatedAt: new Date().toISOString(), cwd: config.cwd, dishes: [], probes: [] };
+          kitchen = emptyKitchenSnapshot(config);
         }
-        lastSnapshot = snapshot;
+        lastKitchenSnapshot = kitchen;
+        const snapshot = withKeepAwake(kitchen, keepAwake);
         res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
         sseClients.add(res);
         req.on("close", () => {
