@@ -162,7 +162,7 @@ export interface GrillRunOptions extends GrillConfig {
   statusKind?: "dish" | "probe";
   force: boolean;
   dryRun: boolean;
-  allowDisplaySleep?: boolean;
+  allowDisplaySleep: boolean;
   uiPort?: number;
   uiOpen?: boolean;
   spec: string;
