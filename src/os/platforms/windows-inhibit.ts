@@ -12,6 +12,10 @@ function flagsFor(display: boolean): number {
     : ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
 }
 
+function formatFlagsForPowerShell(flags: number): string {
+  return String(flags >>> 0);
+}
+
 function buildSetScript(flags: number): string {
   return [
     `$ErrorActionPreference = 'Stop'`,
@@ -22,7 +26,7 @@ function buildSetScript(flags: number): string {
     `  [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);`,
     `}`,
     `"@`,
-    `$result = [CookKeepAwake]::SetThreadExecutionState([uint32]${flags})`,
+    `$result = [CookKeepAwake]::SetThreadExecutionState([uint32]${formatFlagsForPowerShell(flags)})`,
     `if ($result -eq 0) { exit 1 }`,
   ].join("\n");
 }
@@ -30,11 +34,11 @@ function buildSetScript(flags: number): string {
 function buildHoldScript(flags: number): string {
   return [
     buildSetScript(flags),
-    `$clear = [uint32]${ES_CONTINUOUS}`,
+    `$clear = [uint32]${formatFlagsForPowerShell(ES_CONTINUOUS)}`,
     `try {`,
     `  while ($true) {`,
     `    Start-Sleep -Seconds 30`,
-    `    [void][CookKeepAwake]::SetThreadExecutionState([uint32]${flags})`,
+    `    [void][CookKeepAwake]::SetThreadExecutionState([uint32]${formatFlagsForPowerShell(flags)})`,
     `  }`,
     `} finally {`,
     `  [void][CookKeepAwake]::SetThreadExecutionState($clear)`,
@@ -52,7 +56,7 @@ function buildClearScript(): string {
     `  [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);`,
     `}`,
     `"@`,
-    `[void][CookKeepAwake]::SetThreadExecutionState([uint32]${ES_CONTINUOUS})`,
+    `[void][CookKeepAwake]::SetThreadExecutionState([uint32]${formatFlagsForPowerShell(ES_CONTINUOUS)})`,
   ].join("\n");
 }
 
