@@ -10,6 +10,7 @@ import {
 } from "./cli/probes-cli.js";
 import { runWaitCommand } from "./cli/wait-cli.js";
 import { runIntegrateCommand } from "./cli/integrate-cli.js";
+import { runUiCommand } from "./cli/ui-cli.js";
 import { resolveDishId } from "./kitchen/state.js";
 import { runProbeLoop } from "./probe/probe-loop.js";
 
@@ -54,6 +55,14 @@ async function main(): Promise<void> {
 
   if (config.command === "integrate") {
     process.exitCode = runIntegrateCommand(config);
+    return;
+  }
+
+  if (config.command === "ui") {
+    const exitCode = await runUiCommand(config);
+    if (exitCode !== 0) {
+      process.exit(exitCode);
+    }
     return;
   }
 
