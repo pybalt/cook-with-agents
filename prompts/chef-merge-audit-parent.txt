@@ -18,11 +18,17 @@ Respond with a merge audit containing:
 3. Risks or gaps before closing the wave
 4. Your merge decision rationale
 
-End your response with exactly one machine-readable line (last line wins if duplicated):
+When you decide, first run a Shell accept command so the harness can advance even if your reply is truncated:
+- PASS (default): {{acceptCommand}}
+- FIX: same command with `--verdict FIX` appended
+- ROLLBACK_RANK: same command with `--verdict ROLLBACK_RANK` appended
+
+Then end your response with exactly one machine-readable line (last line wins if duplicated):
 MERGE: PASS
 MERGE: FIX
 MERGE: ROLLBACK_RANK
 
+The accept command is the authoritative signal for advancing; the MERGE: line is a backup.
 Use MERGE: PASS only when the parent is healthy and the wave may proceed to plating.
 Use MERGE: FIX when the cook must repair on the parent (name each defect and the file it lives in; your notes are handed verbatim).
 Use MERGE: ROLLBACK_RANK only when this entire rank must be rolled back and replanned — never for fixable defects.

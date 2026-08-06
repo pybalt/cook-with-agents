@@ -227,6 +227,7 @@ Optional in source checkout (`--cwd`): `cook.config.json` or `.cook.config.json`
 
 - Review (post-plating): last line `VERDICT: PASS` | `VERDICT: FAIL` | `VERDICT: DONE`
 - Merge audit: last line `MERGE: PASS` | `MERGE: FIX` | `MERGE: ROLLBACK_RANK`
+- **Explicit accept (preferred):** chef runs `cook accept merge …` or `cook accept review --verdict …` via Shell before the text line. That writes `.kitchen/dishes/<id>/accept.json`; the harness treats the signal as authoritative (advances even if the agent reply is truncated). Text `MERGE:` / `VERDICT:` remains a backup.
 - Cook blocked: summary starts with `BLOCKED:`
 
 ### Fix modes

@@ -39,4 +39,11 @@ VERDICT: PASS
 VERDICT: FAIL
 VERDICT: DONE
 
+Before that line, run exactly one of these Shell commands so the harness can advance even if your reply is truncated:
+- PASS: {{acceptCommandPass}}
+- FAIL: {{acceptCommandFail}}
+- DONE: {{acceptCommandDone}}
+
+The accept command is the authoritative signal for advancing; the VERDICT: line is a backup.
+
 Do not write the word VERDICT anywhere else in your response.

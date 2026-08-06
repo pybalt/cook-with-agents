@@ -27,40 +27,43 @@ export async function runUiCommand(config: GrillRunOptions): Promise<number> {
     allowDisplaySleep: config.allowDisplaySleep,
     reason: "cook ui",
   });
-  const handle = await startUiServer(
-    config,
-    requestedPort,
-    MAX_PORT_ATTEMPTS,
-    () => keepAwake.status,
-  );
-  console.log(`Kitchen Pass dashboard watching ${config.cwd}`);
-  console.log(`Serving at ${handle.url} — Ctrl+C to stop`);
-  if (config.uiOpen !== false) {
-    openBrowser(handle.url);
-  }
-
-  let resolveShutdown!: () => void;
-  const shutdownDone = new Promise<void>((resolvePromise) => {
-    resolveShutdown = resolvePromise;
-  });
-
-  const removeSignalHandlers = installSignalHandlers({
-    onForceExit: () => {
-      keepAwake.release();
-      handle.close();
-      process.exit(SIGNAL_EXIT_CODE);
-    },
-    onGracefulShutdown: async () => {
-      keepAwake.release();
-      handle.close();
-      resolveShutdown();
-    },
-  });
-
   try {
-    await shutdownDone;
+    const handle = await startUiServer(
+      config,
+      requestedPort,
+      MAX_PORT_ATTEMPTS,
+      () => keepAwake.status,
+    );
+    console.log(`Kitchen Pass dashboard watching ${config.cwd}`);
+    console.log(`Serving at ${handle.url} — Ctrl+C to stop`);
+    if (config.uiOpen !== false) {
+      openBrowser(handle.url);
+    }
+
+    let resolveShutdown!: () => void;
+    const shutdownDone = new Promise<void>((resolvePromise) => {
+      resolveShutdown = resolvePromise;
+    });
+
+    const removeSignalHandlers = installSignalHandlers({
+      onForceExit: () => {
+        keepAwake.release();
+        handle.close();
+        process.exit(SIGNAL_EXIT_CODE);
+      },
+      onGracefulShutdown: async () => {
+        keepAwake.release();
+        handle.close();
+        resolveShutdown();
+      },
+    });
+
+    try {
+      await shutdownDone;
+    } finally {
+      removeSignalHandlers();
+    }
   } finally {
-    removeSignalHandlers();
     keepAwake.release();
   }
   process.exit(SIGNAL_EXIT_CODE);

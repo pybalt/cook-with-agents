@@ -17,11 +17,17 @@ Respond with a merge audit containing:
 2. Risks or gaps before merge
 3. Your merge decision rationale
 
-End your response with exactly one machine-readable line (last line wins if duplicated):
+When you decide, first run a Shell accept command so the harness can advance even if your reply is truncated:
+- PASS (default): {{acceptCommand}}
+- FIX: same command with `--verdict FIX` appended
+- ROLLBACK_RANK: same command with `--verdict ROLLBACK_RANK` appended
+
+Then end your response with exactly one machine-readable line (last line wins if duplicated):
 MERGE: PASS
 MERGE: FIX
 MERGE: ROLLBACK_RANK
 
+The accept command is the authoritative signal for advancing; the MERGE: line is a backup.
 Use MERGE: PASS only when the child is committed, based on the current parent, conflict-free, and in scope.
 Use MERGE: FIX when the cook must repair the child before merge (child is kept; your notes are handed verbatim to the cook — name each defect and the file it lives in).
 Use MERGE: ROLLBACK_RANK only when the step's approach itself is wrong and the rank should be rolled back and replanned — never for fixable defects.

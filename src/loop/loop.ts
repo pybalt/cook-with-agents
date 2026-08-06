@@ -7,6 +7,11 @@ import { createAgentProvider } from "../agents/create-agent-provider.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
 import type { AgentRunHooks } from "../agents/hooks.js";
 import { withEventContext } from "../agents/hooks.js";
+import {
+  buildReviewAcceptCommand,
+  clearAcceptSignal,
+  consumeReviewAcceptSignal,
+} from "../kitchen/accept-signal.js";
 import { appendDishEvent, dishEventSink } from "../kitchen/events.js";
 import type { CookPort, CreateCookParams, LoopPorts } from "./loop-ports.js";
 import { adaptCookSessionPort } from "./cook-port-adapter.js";
@@ -1116,10 +1121,27 @@ async function phaseReview(
     return output;
   }
 
+  clearAcceptSignal(config, session.sessionId);
+  const sourceCheckout = session.sourceCheckoutPath ?? config.cwd;
   const prompt = fill(chefReviewPrompt, {
     ...promptVars(config, session),
     ...buildPlatingReviewVars(config, testResult),
     testOutput: redactTestOutput(config, testResult.combined),
+    acceptCommandPass: buildReviewAcceptCommand({
+      sourceCheckout,
+      dishId: session.sessionId,
+      verdict: "PASS",
+    }),
+    acceptCommandFail: buildReviewAcceptCommand({
+      sourceCheckout,
+      dishId: session.sessionId,
+      verdict: "FAIL",
+    }),
+    acceptCommandDone: buildReviewAcceptCommand({
+      sourceCheckout,
+      dishId: session.sessionId,
+      verdict: "DONE",
+    }),
   });
 
   try {
@@ -1143,6 +1165,39 @@ async function phaseReview(
         return `## Chef review (auto)\n\nTransport stalled; accepting verdict from plating gate.\n\nVERDICT: ${autoReviewVerdict}`;
       },
     });
+
+    if (result.status === "ok") {
+      clearAcceptSignal(config, session.sessionId);
+      writeReview(config, session, result.value);
+      return result.value;
+    }
+
+    const accepted = consumeReviewAcceptSignal(config, session.sessionId);
+    if (accepted) {
+      if (testResult.exitCode !== 0 && accepted.verdict !== "FAIL") {
+        log(
+          config,
+          session,
+          `chef review — accept signal ${accepted.verdict} rejected (plating failed)`,
+        );
+      } else {
+        const prior =
+          result.status === "invalid-output"
+            ? result.output
+            : "(chef reply missing or truncated)";
+        const output = [
+          prior,
+          "",
+          "## Accept signal",
+          `cook accept review --verdict ${accepted.verdict}`,
+          `VERDICT: ${accepted.verdict}`,
+        ].join("\n");
+        writeReview(config, session, output);
+        log(config, session, `chef review — accept signal ${accepted.verdict}`);
+        return output;
+      }
+    }
+
     if (result.status === "transport-exhausted") {
       const output = "## Chef review (auto)\n\nTransport exhausted; accepting plating gate.\n\nVERDICT: FAIL";
       writeReview(config, session, output);
@@ -1164,11 +1219,7 @@ async function phaseReview(
       log(config, session, "recovery after invalid chef review output");
       return null;
     }
-    if (result.status !== "ok") {
-      return null;
-    }
-    writeReview(config, session, result.value);
-    return result.value;
+    return null;
   } catch (err) {
     if (classifyFailure(err) === "provider-fatal") {
       failDishOnProviderFatal(config, session, "chef review", err);
@@ -1357,14 +1408,14 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
   const sourceCheckout = config.cwd;
   const ports = options.ports ?? createDefaultLoopPorts();
   const rankDeps = options.rankWidth1Deps ?? {};
+  const harnessLock = ports.acquireHarnessLock(config, {
+    dishId: options.dishId ?? options.resumeSessionId,
+    takeoverStale: options.takeoverStale ?? false,
+  });
   const keepAwake = startKeepAwakeForCommand({
     allowDisplaySleep: options.allowDisplaySleep,
     reason: "cook dish",
     log: (line) => log(config, null, line),
-  });
-  const harnessLock = ports.acquireHarnessLock(config, {
-    dishId: options.dishId ?? options.resumeSessionId,
-    takeoverStale: options.takeoverStale ?? false,
   });
   let heartbeatLockLost = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {

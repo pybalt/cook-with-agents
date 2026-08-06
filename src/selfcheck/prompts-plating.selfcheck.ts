@@ -72,6 +72,19 @@ function runPromptsPlatingSelfcheck(): void {
     "child merge-audit prompt must define MERGE verdict tokens",
   );
   assert(
+    chefMergeAuditChildPrompt.includes("{{acceptCommand}}"),
+    "child merge-audit prompt must include accept command placeholder",
+  );
+  assert(
+    chefMergeAuditParentPrompt.includes("{{acceptCommand}}"),
+    "parent merge-audit prompt must include accept command placeholder",
+  );
+  assert(
+    chefReviewPrompt.includes("{{acceptCommandPass}}") &&
+      chefReviewPrompt.includes("{{acceptCommandDone}}"),
+    "chef-review prompt must include accept command placeholders",
+  );
+  assert(
     chefMergeAuditChildPrompt.includes("Review only"),
     "child merge-audit prompt must be review-only",
   );

@@ -2,6 +2,8 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { assertKitchenDirContained } from "../kitchen/state.js";
 import type {
+  AcceptKind,
+  AcceptMergeScope,
   GrillCommand,
   GrillConfig,
   GrillRunOptions,
@@ -230,6 +232,10 @@ export function parseArgs(argv: string[]): {
   uiPort?: number;
   uiOpen: boolean;
   allowDisplaySleep: boolean;
+  acceptKind?: AcceptKind;
+  acceptScope?: AcceptMergeScope;
+  acceptStepId?: string;
+  acceptVerdict?: string;
   help: boolean;
 } {
   let command: GrillCommand = "run";
@@ -255,6 +261,10 @@ export function parseArgs(argv: string[]): {
   let uiPort: number | undefined;
   let uiOpen = true;
   let allowDisplaySleep = false;
+  let acceptKind: AcceptKind | undefined;
+  let acceptScope: AcceptMergeScope | undefined;
+  let acceptStepId: string | undefined;
+  let acceptVerdict: string | undefined;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -320,6 +330,9 @@ export function parseArgs(argv: string[]): {
         if (statusKind === "probe") {
           throw new Error("status accepts --dish or --probe, not both");
         }
+        if (i + 1 < argv.length && !argv[i + 1]!.startsWith("-")) {
+          dishId = argv[++i];
+        }
         statusKind = "dish";
         break;
       case "--probe":
@@ -366,6 +379,31 @@ export function parseArgs(argv: string[]): {
       case "--takeover-stale":
         takeoverStale = true;
         break;
+      case "--scope":
+      case "--step":
+      case "--verdict": {
+        if (command !== "accept") {
+          throw new Error(`Unknown flag: ${arg}`);
+        }
+        const value = argv[++i];
+        if (arg === "--scope") {
+          if (value !== "child" && value !== "parent") {
+            throw new Error("--scope must be child or parent");
+          }
+          acceptScope = value;
+        } else if (arg === "--step") {
+          if (!value || value.startsWith("-")) {
+            throw new Error("--step requires a step id");
+          }
+          acceptStepId = value;
+        } else {
+          if (!value || value.startsWith("-")) {
+            throw new Error("--verdict requires a value");
+          }
+          acceptVerdict = value;
+        }
+        break;
+      }
       default:
         if (arg.startsWith("-")) {
           throw new Error(`Unknown flag: ${arg}`);
@@ -379,7 +417,8 @@ export function parseArgs(argv: string[]): {
             arg === "integrate" ||
             arg === "investigate" ||
             arg === "probes" ||
-            arg === "ui")
+            arg === "ui" ||
+            arg === "accept")
         ) {
           command = arg === "sessions" ? "dishes" : arg;
           if (
@@ -397,6 +436,20 @@ export function parseArgs(argv: string[]): {
         ) {
           dishId = arg;
           break;
+        }
+        if (command === "accept") {
+          if (arg === "merge" || arg === "review") {
+            if (acceptKind !== undefined) {
+              throw new Error(`cook accept: unexpected argument "${arg}"`);
+            }
+            acceptKind = arg;
+            break;
+          }
+          if (dishId === undefined) {
+            dishId = arg;
+            break;
+          }
+          throw new Error(`cook accept: unexpected argument "${arg}"`);
         }
         if (
           command === "dishes" ||
@@ -434,6 +487,10 @@ export function parseArgs(argv: string[]): {
     uiPort,
     uiOpen,
     allowDisplaySleep,
+    acceptKind,
+    acceptScope,
+    acceptStepId,
+    acceptVerdict,
     help,
   };
 }
@@ -753,6 +810,29 @@ export function loadConfig(argv: string[]): GrillRunOptions & { help: boolean } 
       uiPort: parsed.uiPort,
       uiOpen: parsed.uiOpen,
       allowDisplaySleep: resolveAllowDisplaySleep(parsed.allowDisplaySleep),
+    };
+  }
+
+  if (parsed.command === "accept") {
+    if (!parsed.acceptKind) {
+      throw new Error("cook accept: expected `merge` or `review`");
+    }
+    return {
+      ...defaultConfig(parsed.cwd),
+      command: "accept",
+      cwd: parsed.cwd,
+      kitchenDir,
+      dishId: parsed.dishId,
+      acceptKind: parsed.acceptKind,
+      acceptScope: parsed.acceptScope,
+      acceptStepId: parsed.acceptStepId,
+      acceptVerdict: parsed.acceptVerdict,
+      resume: false,
+      force: false,
+      dryRun: false,
+      help: false,
+      spec: "",
+      apiKey: "",
     };
   }
 
@@ -1100,6 +1180,8 @@ Usage:
   cook status [options]
   cook wait [dishId] [options]
   cook integrate [dishId] [options]
+  cook accept merge --scope child|parent [--step <id>] [--dish <id>] [--verdict PASS|FIX|ROLLBACK_RANK]
+  cook accept review --verdict PASS|FAIL|DONE [--dish <id>]
   cook investigate "<brief>" [options]
   cook investigate --brief-file <path> [options]
   cook investigate --resume [probeId] [options]
@@ -1181,6 +1263,14 @@ Dishes:
                      Service summary
   cook integrate [dishId]
                      Merge a finished dish parent worktree into the original checkout
+  cook accept merge --scope child --step <id> [--dish <id>] [--verdict PASS|FIX|ROLLBACK_RANK]
+                     Chef (or human) records an explicit merge-audit accept signal so the
+                     harness can advance even if the agent reply is truncated. Default
+                     verdict is PASS. Writes .kitchen/dishes/<id>/accept.json.
+  cook accept merge --scope parent [--dish <id>] [--verdict PASS|FIX|ROLLBACK_RANK]
+                     Same for the parent wave merge audit.
+  cook accept review --verdict PASS|FAIL|DONE [--dish <id>]
+                     Explicit post-plating review verdict signal for the harness.
 
 Probes:
   cook investigate "<brief>"

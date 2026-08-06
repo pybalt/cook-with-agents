@@ -28,6 +28,9 @@ function runHelpSelfcheck(): void {
   assertContains(help, "cook status", "usage status");
   assertContains(help, "cook wait [dishId]", "usage wait");
   assertContains(help, "cook integrate [dishId]", "usage integrate");
+  assertContains(help, "cook accept merge", "usage accept merge");
+  assertContains(help, "cook accept review", "usage accept review");
+  assertContains(help, "accept.json", "accept signal file");
   assertContains(help, "--max-parallel-steps", "max parallel steps flag");
   assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
   assertContains(help, "--spec-file", "spec-file flag");

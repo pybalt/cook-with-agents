@@ -149,7 +149,11 @@ export type GrillCommand =
   | "integrate"
   | "investigate"
   | "probes"
-  | "ui";
+  | "ui"
+  | "accept";
+
+export type AcceptKind = "merge" | "review";
+export type AcceptMergeScope = "child" | "parent";
 
 export interface GrillRunOptions extends GrillConfig {
   command: GrillCommand;
@@ -165,6 +169,10 @@ export interface GrillRunOptions extends GrillConfig {
   allowDisplaySleep?: boolean;
   uiPort?: number;
   uiOpen?: boolean;
+  acceptKind?: AcceptKind;
+  acceptScope?: AcceptMergeScope;
+  acceptStepId?: string;
+  acceptVerdict?: string;
   spec: string;
   ports?: LoopPorts;
   rankWidth1Deps?: import("../loop/rank-width1.js").RankWidth1Deps;

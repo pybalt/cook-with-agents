@@ -1,8 +1,13 @@
 import type { AgentRunHooks } from "../agents/hooks.js";
+import {
+  buildMergeAcceptCommand,
+  clearAcceptSignal,
+  consumeMergeAcceptSignal,
+  readAcceptSignal,
+} from "../kitchen/accept-signal.js";
 import { appendMergeAuditNotes, log, pathFor, saveSession } from "../kitchen/state.js";
 import {
   childBranchName,
-  childHasCommitsSinceParentBase,
   parentBranchName,
 } from "../kitchen/worktrees/index.js";
 import {
@@ -21,6 +26,7 @@ import {
   parseMergeVerdict,
   type MergeAuditPorts,
   type MergeAuditResult,
+  type MergeVerdict,
 } from "./merge-audit-stub.js";
 
 const MERGE_AUDIT_FORMAT_REPROMPT_SUFFIX = [
@@ -31,6 +37,10 @@ const MERGE_AUDIT_FORMAT_REPROMPT_SUFFIX = [
   "MERGE: FIX",
   "MERGE: ROLLBACK_RANK",
 ].join("\n");
+
+function sourceCheckoutForAccept(config: GrillConfig, session: SessionState): string {
+  return session.sourceCheckoutPath ?? config.cwd;
+}
 
 function mergeAuditPromptVars(
   config: GrillConfig,
@@ -47,6 +57,12 @@ function mergeAuditPromptVars(
     parentWorktreePath: session.parentWorktreePath ?? config.cwd,
     childBranch: childBranchName(id, stepId),
     parentBranch: parentBranchName(id),
+    acceptCommand: buildMergeAcceptCommand({
+      sourceCheckout: sourceCheckoutForAccept(config, session),
+      dishId: id,
+      scope: "child",
+      stepId,
+    }),
   };
 }
 
@@ -76,6 +92,11 @@ function mergeAuditParentPromptVars(
     parentWorktreePath: session.parentWorktreePath ?? config.cwd,
     parentBranch: parentBranchName(id),
     childBranch: stepIds.map((stepId) => childBranchName(id, stepId)).join(", "),
+    acceptCommand: buildMergeAcceptCommand({
+      sourceCheckout: sourceCheckoutForAccept(config, session),
+      dishId: id,
+      scope: "parent",
+    }),
   };
 }
 
@@ -87,10 +108,52 @@ function buildMergeAuditResult(scope: "child" | "parent", output: string): Merge
   return { status: "verdict", verdict: parsed, scope, output };
 }
 
+function applyAcceptSignal(
+  harnessConfig: GrillConfig,
+  session: SessionState,
+  scope: "child" | "parent",
+  stepId: string | undefined,
+  audit: MergeAuditResult,
+): MergeAuditResult {
+  if (audit.status === "verdict") {
+    clearAcceptSignal(harnessConfig, session.sessionId);
+    return audit;
+  }
+  const accepted = consumeMergeAcceptSignal(
+    harnessConfig,
+    session.sessionId,
+    scope,
+    stepId,
+  );
+  if (!accepted) {
+    return audit;
+  }
+  const prior =
+    audit.status === "transport-exhausted"
+      ? "(chef reply missing or truncated)"
+      : audit.output;
+  const output = [
+    prior,
+    "",
+    `## Accept signal`,
+    `cook accept merge --scope ${accepted.scope}${
+      accepted.stepId ? ` --step ${accepted.stepId}` : ""
+    } → ${accepted.verdict}`,
+    `MERGE: ${accepted.verdict}`,
+  ].join("\n");
+  log(
+    harnessConfig,
+    session,
+    `merge audit ${scope}${stepId ? ` ${stepId}` : ""} — accept signal ${accepted.verdict}`,
+  );
+  return { status: "verdict", verdict: accepted.verdict as MergeVerdict, scope, output };
+}
+
 async function runMergeAuditWithFormatReprompt(
   harnessConfig: GrillConfig,
   session: SessionState,
   scope: "child" | "parent",
+  stepId: string | undefined,
   phaseLabel: string,
   prompt: string,
   runChef: LoopPorts["runChef"],
@@ -122,6 +185,15 @@ async function runMergeAuditWithFormatReprompt(
     return firstResult;
   }
 
+  const pendingAccept = readAcceptSignal(harnessConfig, session.sessionId);
+  if (
+    pendingAccept?.kind === "merge" &&
+    pendingAccept.scope === scope &&
+    (scope === "parent" || pendingAccept.stepId === stepId)
+  ) {
+    return firstResult;
+  }
+
   const reprompt = `${prompt}${MERGE_AUDIT_FORMAT_REPROMPT_SUFFIX}`;
   const second = await invoke(reprompt);
   if (second.status === "transport-exhausted") {
@@ -132,18 +204,6 @@ async function runMergeAuditWithFormatReprompt(
   }
 
   return buildMergeAuditResult(scope, second.value);
-}
-
-function childHasStepCommits(session: SessionState, stepId: string): boolean {
-  const childPath = session.childWorktreePaths?.[stepId];
-  if (!childPath) {
-    return false;
-  }
-  try {
-    return childHasCommitsSinceParentBase(childPath, parentBranchName(session.sessionId));
-  } catch {
-    return false;
-  }
 }
 
 export function createChefMergeAuditPorts(
@@ -157,17 +217,7 @@ export function createChefMergeAuditPorts(
     async runChildMergeAudit(stepId) {
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
-      if (childHasStepCommits(session, stepId)) {
-        const output = `## Child merge audit (auto)\n\nStep: ${stepId}\n\nMERGE: PASS`;
-        log(
-          harnessConfig,
-          session,
-          `child merge audit ${stepId} — skipping chef (child commits present)`,
-        );
-        appendMergeAuditNotes(session, `child:${stepId}`, output);
-        saveSession(harnessConfig, session);
-        return { status: "verdict", verdict: "PASS", scope: "child", output };
-      }
+      clearAcceptSignal(harnessConfig, session.sessionId);
       const prompt = fill(
         chefMergeAuditChildPrompt,
         mergeAuditPromptVars(harnessConfig, session, stepId),
@@ -176,49 +226,25 @@ export function createChefMergeAuditPorts(
         harnessConfig,
         session,
         "child",
+        stepId,
         `child merge audit ${stepId}`,
         prompt,
         runChef,
         chefConfig,
         hooks,
       );
-      if (audit.status !== "transport-exhausted") {
-        appendMergeAuditNotes(session, `child:${stepId}`, audit.output);
+      const resolved = applyAcceptSignal(harnessConfig, session, "child", stepId, audit);
+      if (resolved.status !== "transport-exhausted") {
+        appendMergeAuditNotes(session, `child:${stepId}`, resolved.output);
         saveSession(harnessConfig, session);
       }
-      return audit;
+      return resolved;
     },
     async runParentMergeAudit(stepIds, childWorktreePaths) {
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
+      clearAcceptSignal(harnessConfig, session.sessionId);
       const waveStepIds = stepIds.length > 0 ? [...stepIds] : [""];
-      const childPaths = childWorktreePaths ?? session.childWorktreePaths;
-      const merged = new Set(session.mergedRankStepIds ?? []);
-      const allWaveMerged =
-        waveStepIds.length > 0 &&
-        waveStepIds.every((stepId) => stepId !== "" && merged.has(stepId));
-      const allHaveChildCommits =
-        waveStepIds.length > 0 &&
-        waveStepIds.every(
-          (stepId) =>
-            stepId !== "" &&
-            childPaths?.[stepId] !== undefined &&
-            childHasStepCommits(session, stepId),
-        );
-      if (allWaveMerged || allHaveChildCommits) {
-        const label = waveStepIds.join(", ");
-        const output = `## Parent merge audit (auto)\n\nSteps: ${label}\n\nMERGE: PASS`;
-        log(
-          harnessConfig,
-          session,
-          allWaveMerged
-            ? `parent merge audit — skipping chef (wave already merged [${label}])`
-            : `parent merge audit — skipping chef (child commits present for wave [${label}])`,
-        );
-        appendMergeAuditNotes(session, `parent:${waveStepIds.join("+")}`, output);
-        saveSession(harnessConfig, session);
-        return { status: "verdict", verdict: "PASS", scope: "parent", output };
-      }
       const prompt = fill(
         chefMergeAuditParentPrompt,
         mergeAuditParentPromptVars(harnessConfig, session, waveStepIds, childWorktreePaths),
@@ -227,17 +253,19 @@ export function createChefMergeAuditPorts(
         harnessConfig,
         session,
         "parent",
+        undefined,
         `parent merge audit [${waveStepIds.join(", ")}]`,
         prompt,
         runChef,
         chefConfig,
         hooks,
       );
-      if (audit.status !== "transport-exhausted") {
-        appendMergeAuditNotes(session, `parent:${waveStepIds.join("+")}`, audit.output);
+      const resolved = applyAcceptSignal(harnessConfig, session, "parent", undefined, audit);
+      if (resolved.status !== "transport-exhausted") {
+        appendMergeAuditNotes(session, `parent:${waveStepIds.join("+")}`, resolved.output);
         saveSession(harnessConfig, session);
       }
-      return audit;
+      return resolved;
     },
   };
 }

@@ -9,6 +9,7 @@ import {
   printProbes,
   printResolvedStatus,
 } from "./cli/probes-cli.js";
+import { runAcceptCommand } from "./cli/accept-cli.js";
 import { runWaitCommand } from "./cli/wait-cli.js";
 import { runIntegrateCommand } from "./cli/integrate-cli.js";
 import { runUiCommand } from "./cli/ui-cli.js";
@@ -79,6 +80,11 @@ async function main(): Promise<void> {
 
   if (config.command === "integrate") {
     process.exitCode = runIntegrateCommand(config);
+    return;
+  }
+
+  if (config.command === "accept") {
+    process.exitCode = runAcceptCommand(config);
     return;
   }
 
