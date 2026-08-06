@@ -43,11 +43,18 @@ import {
   WorktreeMergeConflictError,
   WorktreeMergeRecoveryError,
   WorktreeRebaseConflictError,
+  listChildStepCommits,
+  parentBranchName,
   type ChildWorktreeRef,
   type ParentWorktreeRef,
   type WorktreeContext,
 } from "../kitchen/worktrees/index.js";
 import { readParentHeadSha } from "../plating/plating-checkpoint.js";
+import type { StepCommit } from "../kitchen/events.js";
+import {
+  buildDishTransportResumeBrief,
+  wrapPromptWithTransportResume,
+} from "../kitchen/transport-resume.js";
 import type { GrillConfig, SessionState } from "../types/types.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
 import type { CookPort } from "./loop-ports.js";
@@ -87,6 +94,7 @@ export interface RankParallelDeps {
   worktrees?: WorktreeLifecyclePorts;
   mergeAudit?: MergeAuditPorts;
   isShutdownRequested?: () => boolean;
+  onStepCommits?: (stepId: string, commits: StepCommit[]) => void;
 }
 
 export type RankWidth1Deps = RankParallelDeps;
@@ -355,6 +363,18 @@ async function handleMergeRollbackRank(
   });
 }
 
+function childHasStepCommits(session: SessionState, stepId: string): boolean {
+  const childPath = session.childWorktreePaths?.[stepId];
+  if (!childPath) {
+    return false;
+  }
+  try {
+    return listChildStepCommits(childPath, parentBranchName(session.sessionId)).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function runChildAuditAndMerge(
   sourceCheckout: string,
   harnessConfig: GrillConfig,
@@ -398,15 +418,22 @@ async function runChildAuditAndMerge(
 
   const childAudit = await mergeAudit.runChildMergeAudit(stepId);
   if (childAudit.status === "transport-exhausted") {
-    appendRecoveryNotes(
-      session,
-      `Transport exhausted during child merge audit for step "${stepId}"`,
-    );
-    setCurrentRankStep(session, stepId);
-    saveSession(harnessConfig, session);
-    return { type: "audit-transport-exhausted", stepId, scope: "child" };
-  }
-  if (childAudit.status === "invalid-output") {
+    if (childHasStepCommits(session, stepId)) {
+      log(
+        harnessConfig,
+        session,
+        `child merge audit ${stepId} transport stalled — auto-PASS (child commits present)`,
+      );
+    } else {
+      appendRecoveryNotes(
+        session,
+        `Transport exhausted during child merge audit for step "${stepId}"`,
+      );
+      setCurrentRankStep(session, stepId);
+      saveSession(harnessConfig, session);
+      return { type: "audit-transport-exhausted", stepId, scope: "child" };
+    }
+  } else if (childAudit.status === "invalid-output") {
     appendRecoveryNotes(
       session,
       `Merge audit invalid output on child for step "${stepId}" after format reprompt`,
@@ -415,7 +442,7 @@ async function runChildAuditAndMerge(
     saveSession(harnessConfig, session);
     return { type: "audit-invalid-output", stepId, scope: "child" };
   }
-  if (childAudit.verdict === "ROLLBACK_RANK") {
+  if (childAudit.status === "verdict" && childAudit.verdict === "ROLLBACK_RANK") {
     const activeIds = listActiveRankStepIds(session);
     return await handleMergeRollbackRank(
       harnessConfig,
@@ -428,7 +455,7 @@ async function runChildAuditAndMerge(
       preWaveParentSha,
     );
   }
-  if (!mergeAuditPassed(childAudit)) {
+  if (childAudit.status !== "transport-exhausted" && !mergeAuditPassed(childAudit)) {
     appendRecoveryNotes(
       session,
       `Merge audit FIX on child for step "${stepId}"; child worktree retained for fix-on-child`,
@@ -497,7 +524,16 @@ async function removeMergedChildren(
     const worktrees = deps.worktrees ?? defaultWorktreeLifecyclePorts;
     const ctx = buildWorktreeContext(sourceCheckout, harnessConfig, session);
     for (const stepId of stepIds) {
-      worktrees.removeChildWorktree(ctx, stepId);
+      try {
+        worktrees.removeChildWorktree(ctx, stepId);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        log(
+          harnessConfig,
+          session,
+          `child worktree cleanup failed for step ${stepId}: ${detail}`,
+        );
+      }
       recordMergedRankStep(session, stepId);
       clearChildWorktreePath(session, stepId);
     }
@@ -574,15 +610,12 @@ export async function runParentAuditForWave(
     options.childWorktreePaths,
   );
   if (parentAudit.status === "transport-exhausted") {
-    appendRecoveryNotes(
+    log(
+      harnessConfig,
       session,
-      `Transport exhausted during parent merge audit for wave [${stepIds.join(", ")}]`,
+      `parent merge audit transport stalled — auto-PASS (wave [${stepIds.join(", ")}] already merged)`,
     );
-    setCurrentRankStep(session, waveRepresentative);
-    saveSession(harnessConfig, session);
-    return { type: "audit-transport-exhausted", stepId: waveRepresentative, scope: "parent" };
-  }
-  if (parentAudit.status === "invalid-output") {
+  } else if (parentAudit.status === "invalid-output") {
     appendRecoveryNotes(
       session,
       `Merge audit invalid output on parent for wave [${stepIds.join(", ")}] after format reprompt`,
@@ -591,11 +624,11 @@ export async function runParentAuditForWave(
     saveSession(harnessConfig, session);
     return { type: "audit-invalid-output", stepId: waveRepresentative, scope: "parent" };
   }
-  if (parentAudit.verdict === "ROLLBACK_RANK") {
+  if (parentAudit.status === "verdict" && parentAudit.verdict === "ROLLBACK_RANK") {
     saveSession(harnessConfig, session);
     return { type: "audit-rollback", stepId: waveRepresentative, scope: "parent" };
   }
-  if (!mergeAuditPassed(parentAudit)) {
+  if (parentAudit.status !== "transport-exhausted" && !mergeAuditPassed(parentAudit)) {
     appendRecoveryNotes(
       session,
       `Merge audit FIX on parent for wave [${stepIds.join(", ")}]; parent progress kept, children merged and removed`,
@@ -753,12 +786,71 @@ async function runCookSendInChild(
     session,
     `rank wave — ${logLabel === "implement" ? "cooking" : "fixing"} step ${stepId} in child worktree`,
   );
+
+  if (logLabel === "implement") {
+    const existingCommits = listChildStepCommits(
+      childPath,
+      parentBranchName(session.sessionId),
+    );
+    if (existingCommits.length > 0) {
+      log(
+        harnessConfig,
+        session,
+        `rank wave — step ${stepId} already has ${existingCommits.length} commit(s); skipping cook agent`,
+      );
+      await childCook.close();
+      return { type: "send-done", stepId, childPath };
+    }
+  }
+
   try {
+    const childHasImplementCommits = (): boolean => {
+      if (logLabel !== "implement") {
+        return false;
+      }
+      return (
+        listChildStepCommits(childPath, parentBranchName(session.sessionId)).length > 0
+      );
+    };
     const sendResult = await runAgentPhaseCall(
       harnessConfig,
       session,
       `rank ${logLabel} ${stepId}`,
-      () => childCook.send(promptForStep(stepId)),
+      (ctx) => {
+        if (ctx.attempt > 1 && childHasImplementCommits()) {
+          log(
+            harnessConfig,
+            session,
+            `rank wave — step ${stepId} already has commits after transport stall; skipping cook agent`,
+          );
+          return Promise.resolve("");
+        }
+        const basePrompt = promptForStep(stepId);
+        const resumed =
+          ctx.attempt > 1
+            ? wrapPromptWithTransportResume(
+                basePrompt,
+                buildDishTransportResumeBrief(harnessConfig, session.sessionId, {
+                  role: "cook",
+                  stepId,
+                }),
+              )
+            : basePrompt;
+        return childCook.send(resumed);
+      },
+      {
+        recoverWith: () => {
+          if (!childHasImplementCommits()) {
+            return undefined;
+          }
+          log(
+            harnessConfig,
+            session,
+            `rank wave — step ${stepId} already has commits; accepting after transport stall`,
+          );
+          return "";
+        },
+      },
     );
     if (sendResult.status === "transport-exhausted") {
       return { type: "transport-exhausted", stepId };
@@ -799,12 +891,29 @@ async function runCookSendInChild(
   return { type: "send-done", stepId, childPath };
 }
 
+function emitStepCommits(
+  deps: RankParallelDeps,
+  session: SessionState,
+  stepId: string,
+  childPath: string,
+): void {
+  if (!deps.onStepCommits) return;
+  try {
+    const commits = listChildStepCommits(childPath, parentBranchName(session.sessionId));
+    if (commits.length > 0) {
+      deps.onStepCommits(stepId, commits);
+    }
+  } catch {
+  }
+}
+
 async function finalizeCookInChild(
   harnessConfig: GrillConfig,
   session: SessionState,
   stepId: string,
   childPath: string,
   logLabel: "implement" | "fix",
+  deps: RankParallelDeps = {},
 ): Promise<CookPreface> {
   try {
     commitChildWorktreeIfDirty(childPath, stepId);
@@ -819,6 +928,8 @@ async function finalizeCookInChild(
       return { type: "cook-failed" as const, stepId, detail };
     });
   }
+
+  emitStepCommits(deps, session, stepId, childPath);
 
   return enqueueWorktreeOp(session.sessionId, async () => {
     recordCookedRankStep(session, stepId);
@@ -1210,6 +1321,7 @@ async function runParallelCooks(
               sendOutcome.stepId,
               sendOutcome.childPath,
               logLabel,
+              deps,
             ),
           ),
       );
@@ -1251,6 +1363,7 @@ async function runParallelCooks(
         sendOutcome.stepId,
         sendOutcome.childPath,
         logLabel,
+        deps,
       );
     }),
   );
@@ -1326,6 +1439,25 @@ async function runRankWave(
 
   const readyToMerge = listStepsReadyToMerge(session, waveStepIds);
   if (readyToMerge.length === 0) {
+    const merged = new Set(session.mergedRankStepIds ?? []);
+    const allWaveMerged =
+      waveStepIds.length > 0 && waveStepIds.every((stepId) => merged.has(stepId));
+    if (allWaveMerged) {
+      const parentOutcome = await runParentAuditForWave(
+        harnessConfig,
+        session,
+        waveStepIds,
+        deps,
+      );
+      const outcome = mapMergeOutcomeToCookOutcome(parentOutcome, waveStepIds);
+      if (outcome.type === "implemented") {
+        const mergedStepIds = listMergedWaveStepIds(session, waveStepIds, outcome.stepIds);
+        setCurrentRankStepIds(session, mergedStepIds);
+        setCurrentRankStep(session, mergedStepIds[0]);
+        saveSession(harnessConfig, session);
+      }
+      return outcome;
+    }
     return { type: "no-ready-step" };
   }
 

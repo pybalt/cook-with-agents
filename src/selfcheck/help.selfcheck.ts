@@ -30,10 +30,20 @@ function runHelpSelfcheck(): void {
   assertContains(help, "cook integrate [dishId]", "usage integrate");
   assertContains(help, "--max-parallel-steps", "max parallel steps flag");
   assertNotContains(help, "cook sessions", "help must not list cook sessions as primary");
+  assertContains(help, "--spec-file", "spec-file flag");
+  assertNotContains(help, "-f, --spec-file", "spec-file must not reuse -f short flag");
+  assertContains(help, "cook --spec-file", "spec-file usage example");
   assertContains(help, "--dry-run", "dry-run flag");
   assertContains(help, "--dish", "status dish flag");
   assertContains(help, "--probe", "status probe flag");
   assertContains(help, "0 = never restart", "supervisor zero restarts note");
+  assertContains(help, "cook ui", "usage ui");
+  assertContains(help, "--port", "ui port flag");
+  assertContains(help, "default: 4200", "ui port default");
+  assertContains(help, "--no-open", "ui no-open flag");
+  assertContains(help, "--allow-display-sleep", "allow display sleep flag");
+  assertContains(help, "COOK_ALLOW_DISPLAY_SLEEP", "allow display sleep env");
+  assertContains(help, "Long-lived commands", "keep-awake long-lived note");
 
   const integrateIndex = help.indexOf("cook integrate [dishId]\n");
   const integrateSection = integrateIndex >= 0 ? help.slice(integrateIndex) : help;

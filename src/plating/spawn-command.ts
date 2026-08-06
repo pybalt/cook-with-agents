@@ -65,18 +65,43 @@ function runSpawnSync(
   return finalizeTimedOutResult(spawnSync(command, args, opts));
 }
 
+function resolveSpawnCommand(command: string): string {
+  if (process.platform === "win32" && command.toLowerCase() === "npm") {
+    return process.execPath.replace(/node(?:\.exe)?$/i, "npm.cmd");
+  }
+  return command;
+}
+
+function spawnNpmOnWindows(
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+): SpawnSyncReturns<string> {
+  const line = `npm ${args.map(quoteCmdArg).join(" ")}`;
+  return finalizeTimedOutResult(
+    spawnSync(line, {
+      ...options,
+      shell: true,
+      timeout: options.timeout ?? COMMAND_TIMEOUT_MS,
+    }),
+  );
+}
+
 export function spawnCommandSync(
   command: string,
   args: string[],
   options: SpawnSyncOptionsWithStringEncoding,
 ): SpawnSyncReturns<string> {
-  const direct = runSpawnSync(command, args, options);
+  if (process.platform === "win32" && command.toLowerCase() === "npm") {
+    return spawnNpmOnWindows(args, options);
+  }
+  const resolved = resolveSpawnCommand(command);
+  const direct = runSpawnSync(resolved, args, options);
   if (process.platform !== "win32" || !direct.error) {
     return direct;
   }
   const code = (direct.error as NodeJS.ErrnoException).code;
-  if (code === "ENOENT" || (code === "EINVAL" && /\.(cmd|bat)$/i.test(command))) {
-    return runSpawnSync("cmd", buildCmdShimArgv(command, args), options);
+  if (code === "ENOENT" || (code === "EINVAL" && /\.(cmd|bat)$/i.test(resolved))) {
+    return runSpawnSync("cmd", buildCmdShimArgv(resolved, args), options);
   }
   return direct;
 }

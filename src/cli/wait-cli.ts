@@ -5,6 +5,8 @@ import {
   resolveDishId,
 } from "../kitchen/state.js";
 import { ensureServiceSummaryForTerminalDish } from "../kitchen/service-summary.js";
+import { installSignalHandlers } from "../loop/signal-shutdown.js";
+import { startKeepAwakeForCommand } from "../os/keep-awake-lifecycle.js";
 import {
   createWaitSupervisorState,
   decideAfterRunner,
@@ -13,6 +15,7 @@ import {
 } from "./wait-supervisor.js";
 
 const TERMINAL_PHASES = new Set<SessionState["phase"]>(["done", "failed"]);
+const SIGNAL_EXIT_CODE = 130;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => {
@@ -68,52 +71,73 @@ export async function runWaitCommand(
   const supervisorState = createWaitSupervisorState();
   recordSessionProgress(supervisorState, session);
 
-  const gatedConfig: GrillRunOptions = session.runGates
-    ? { ...config, ...applyImmutableRunGates(config, session.runGates) }
-    : config;
+  const keepAwake = startKeepAwakeForCommand({
+    allowDisplaySleep: config.allowDisplaySleep,
+    reason: "cook wait",
+  });
 
-  const resumeOptions: GrillRunOptions = {
-    ...gatedConfig,
-    command: "run",
-    resume: true,
-    resumeSessionId: dishId,
-    dishId,
-    takeoverStale: config.takeoverStale ?? false,
-  };
+  const removeSignalHandlers = installSignalHandlers({
+    onForceExit: () => {
+      keepAwake.release();
+      process.exit(SIGNAL_EXIT_CODE);
+    },
+    onGracefulShutdown: async () => {
+      keepAwake.release();
+      process.exit(SIGNAL_EXIT_CODE);
+    },
+  });
 
-  while (!isTerminalPhase(session.phase)) {
-    let outcome: RunnerOutcome;
-    try {
-      const exitCode = await resumeDish(resumeOptions);
-      outcome = { kind: "return", exitCode };
-    } catch (error) {
-      outcome = { kind: "throw", error };
+  try {
+    const gatedConfig: GrillRunOptions = session.runGates
+      ? { ...config, ...applyImmutableRunGates(config, session.runGates) }
+      : config;
+
+    const resumeOptions: GrillRunOptions = {
+      ...gatedConfig,
+      command: "run",
+      resume: true,
+      resumeSessionId: dishId,
+      dishId,
+      takeoverStale: config.takeoverStale ?? false,
+    };
+
+    while (!isTerminalPhase(session.phase)) {
+      let outcome: RunnerOutcome;
+      try {
+        const exitCode = await resumeDish(resumeOptions);
+        outcome = { kind: "return", exitCode };
+      } catch (error) {
+        outcome = { kind: "throw", error };
+      }
+
+      const refreshed = loadSessionById(config, dishId);
+      if (!refreshed) {
+        console.error(`Dish session disappeared while waiting: ${dishId}`);
+        return 1;
+      }
+      session = refreshed;
+
+      if (isTerminalPhase(session.phase)) {
+        return printTerminalSummary(config, session);
+      }
+
+      const decision = decideAfterRunner(gatedConfig, supervisorState, session, outcome);
+      if (decision.action === "fatal") {
+        console.error(decision.message);
+        return 1;
+      }
+      if (decision.action === "circuit-break") {
+        console.error(decision.message);
+        return 1;
+      }
+      if (decision.action === "backoff") {
+        await sleep(decision.backoffMs);
+      }
     }
 
-    const refreshed = loadSessionById(config, dishId);
-    if (!refreshed) {
-      console.error(`Dish session disappeared while waiting: ${dishId}`);
-      return 1;
-    }
-    session = refreshed;
-
-    if (isTerminalPhase(session.phase)) {
-      return printTerminalSummary(config, session);
-    }
-
-    const decision = decideAfterRunner(gatedConfig, supervisorState, session, outcome);
-    if (decision.action === "fatal") {
-      console.error(decision.message);
-      return 1;
-    }
-    if (decision.action === "circuit-break") {
-      console.error(decision.message);
-      return 1;
-    }
-    if (decision.action === "backoff") {
-      await sleep(decision.backoffMs);
-    }
+    return printTerminalSummary(config, session);
+  } finally {
+    removeSignalHandlers();
+    keepAwake.release();
   }
-
-  return printTerminalSummary(config, session);
 }

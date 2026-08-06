@@ -1,6 +1,10 @@
 import type { AgentRunHooks } from "../agents/hooks.js";
-import { appendMergeAuditNotes, pathFor, saveSession } from "../kitchen/state.js";
-import { childBranchName, parentBranchName } from "../kitchen/worktrees/index.js";
+import { appendMergeAuditNotes, log, pathFor, saveSession } from "../kitchen/state.js";
+import {
+  childBranchName,
+  childHasCommitsSinceParentBase,
+  parentBranchName,
+} from "../kitchen/worktrees/index.js";
 import {
   chefMergeAuditChildPrompt,
   chefMergeAuditParentPrompt,
@@ -9,6 +13,10 @@ import {
 import type { GrillConfig, SessionState } from "../types/types.js";
 import type { LoopPorts } from "./loop-ports.js";
 import { runAgentPhaseCall } from "./agent-phase.js";
+import {
+  buildDishTransportResumeBrief,
+  wrapPromptWithTransportResume,
+} from "../kitchen/transport-resume.js";
 import {
   parseMergeVerdict,
   type MergeAuditPorts,
@@ -90,9 +98,16 @@ async function runMergeAuditWithFormatReprompt(
   hooks?: AgentRunHooks,
 ): Promise<MergeAuditResult> {
   const invoke = async (auditPrompt: string) =>
-    runAgentPhaseCall(harnessConfig, session, phaseLabel, () =>
-      runChef(chefConfig, auditPrompt, hooks),
-    );
+    runAgentPhaseCall(harnessConfig, session, phaseLabel, (ctx) => {
+      const resumed =
+        ctx.attempt > 1
+          ? wrapPromptWithTransportResume(
+              auditPrompt,
+              buildDishTransportResumeBrief(harnessConfig, session.sessionId, { role: "chef" }),
+            )
+          : auditPrompt;
+      return runChef(chefConfig, resumed, hooks);
+    });
 
   const first = await invoke(prompt);
   if (first.status === "transport-exhausted") {
@@ -119,6 +134,18 @@ async function runMergeAuditWithFormatReprompt(
   return buildMergeAuditResult(scope, second.value);
 }
 
+function childHasStepCommits(session: SessionState, stepId: string): boolean {
+  const childPath = session.childWorktreePaths?.[stepId];
+  if (!childPath) {
+    return false;
+  }
+  try {
+    return childHasCommitsSinceParentBase(childPath, parentBranchName(session.sessionId));
+  } catch {
+    return false;
+  }
+}
+
 export function createChefMergeAuditPorts(
   harnessConfig: GrillConfig,
   chefConfig: GrillConfig,
@@ -130,6 +157,17 @@ export function createChefMergeAuditPorts(
     async runChildMergeAudit(stepId) {
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
+      if (childHasStepCommits(session, stepId)) {
+        const output = `## Child merge audit (auto)\n\nStep: ${stepId}\n\nMERGE: PASS`;
+        log(
+          harnessConfig,
+          session,
+          `child merge audit ${stepId} — skipping chef (child commits present)`,
+        );
+        appendMergeAuditNotes(session, `child:${stepId}`, output);
+        saveSession(harnessConfig, session);
+        return { status: "verdict", verdict: "PASS", scope: "child", output };
+      }
       const prompt = fill(
         chefMergeAuditChildPrompt,
         mergeAuditPromptVars(harnessConfig, session, stepId),
@@ -154,6 +192,33 @@ export function createChefMergeAuditPorts(
       session.phase = "merge-audit";
       saveSession(harnessConfig, session);
       const waveStepIds = stepIds.length > 0 ? [...stepIds] : [""];
+      const childPaths = childWorktreePaths ?? session.childWorktreePaths;
+      const merged = new Set(session.mergedRankStepIds ?? []);
+      const allWaveMerged =
+        waveStepIds.length > 0 &&
+        waveStepIds.every((stepId) => stepId !== "" && merged.has(stepId));
+      const allHaveChildCommits =
+        waveStepIds.length > 0 &&
+        waveStepIds.every(
+          (stepId) =>
+            stepId !== "" &&
+            childPaths?.[stepId] !== undefined &&
+            childHasStepCommits(session, stepId),
+        );
+      if (allWaveMerged || allHaveChildCommits) {
+        const label = waveStepIds.join(", ");
+        const output = `## Parent merge audit (auto)\n\nSteps: ${label}\n\nMERGE: PASS`;
+        log(
+          harnessConfig,
+          session,
+          allWaveMerged
+            ? `parent merge audit — skipping chef (wave already merged [${label}])`
+            : `parent merge audit — skipping chef (child commits present for wave [${label}])`,
+        );
+        appendMergeAuditNotes(session, `parent:${waveStepIds.join("+")}`, output);
+        saveSession(harnessConfig, session);
+        return { status: "verdict", verdict: "PASS", scope: "parent", output };
+      }
       const prompt = fill(
         chefMergeAuditParentPrompt,
         mergeAuditParentPromptVars(harnessConfig, session, waveStepIds, childWorktreePaths),

@@ -124,6 +124,22 @@ function runCliArgsSelfcheck(): void {
     rmSync(defaultDir, { recursive: true, force: true });
   }
 
+  const uiConfigDir = mkdtempSync(join(tmpdir(), "cook-ui-selfcheck-"));
+  try {
+    const uiCfg = loadConfig(["ui", "--cwd", uiConfigDir]);
+    assert(uiCfg.command === "ui", "loadConfig ui should resolve command");
+    assert(uiCfg.apiKey === "", "ui should not require CURSOR_API_KEY");
+    const uiPortCfg = loadConfig(["ui", "--port", "4500", "--cwd", uiConfigDir]);
+    assert(uiPortCfg.uiPort === 4500, "loadConfig ui should resolve --port");
+    assert(uiPortCfg.uiOpen !== false, "loadConfig ui should default uiOpen");
+    const uiNoOpenCfg = loadConfig(["ui", "--no-open", "--cwd", uiConfigDir]);
+    assert(uiNoOpenCfg.uiOpen === false, "loadConfig ui should resolve --no-open");
+    const uiAllowCfg = loadConfig(["ui", "--allow-display-sleep", "--cwd", uiConfigDir]);
+    assert(uiAllowCfg.allowDisplaySleep === true, "loadConfig ui should resolve --allow-display-sleep");
+  } finally {
+    rmSync(uiConfigDir, { recursive: true, force: true });
+  }
+
   const multiToken = parseArgs([
     "spec",
     "--test",
@@ -358,12 +374,146 @@ function runCliArgsSelfcheck(): void {
   assert(statusCmd.command === "status", "status should be parsed as command");
   assert(statusCmd.cwd === resolve("."), "status command should honor --cwd");
 
+  const uiCmd = parseArgs(["ui"]);
+  assert(uiCmd.command === "ui", "ui should be parsed as command");
+  assert(uiCmd.spec === "", "ui command should not populate spec");
+  assert(uiCmd.uiPort === undefined, "ui without --port should leave uiPort unset");
+
+  const uiPortCmd = parseArgs(["ui", "--port", "4321"]);
+  assert(uiPortCmd.uiPort === 4321, "ui --port should parse value");
+  assert(uiPortCmd.uiOpen, "ui --port should keep uiOpen default true");
+
+  const uiNoOpenCmd = parseArgs(["ui", "--no-open"]);
+  assert(uiNoOpenCmd.uiOpen === false, "ui --no-open should set uiOpen false");
+
+  const uiAllowCmd = parseArgs(["ui", "--allow-display-sleep"]);
+  assert(uiAllowCmd.allowDisplaySleep === true, "ui --allow-display-sleep should set flag");
+  assert(parseArgs(["ui"]).allowDisplaySleep === false, "ui default allowDisplaySleep false");
+
+  let invalidPortThrew = false;
+  try {
+    parseArgs(["ui", "--port", "0"]);
+  } catch (err) {
+    invalidPortThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--port must be an integer"),
+      `invalid --port should throw, got ${String(err)}`,
+    );
+  }
+  assert(invalidPortThrew, "invalid --port should throw");
+
   const resumeId = parseArgs(["--resume", "20260101T000000Z-aaaa"]);
   assert(resumeId.resume, "--resume should set resume flag");
   assert(
     resumeId.resumeSessionId === "20260101T000000Z-aaaa",
     "--resume should capture session id",
   );
+
+  const specFileArg = parseArgs(["--spec-file", "my-spec.md"]);
+  assert(
+    specFileArg.specFile === "my-spec.md",
+    `--spec-file should set specFile, got ${JSON.stringify(specFileArg.specFile)}`,
+  );
+  assert(specFileArg.spec === "", "--spec-file should not populate inline spec");
+
+  const foragerShort = parseArgs(["-f", "composer-2.5"]);
+  assert(
+    foragerShort.forager?.id === "composer-2.5",
+    `-f should set forager model, got ${JSON.stringify(foragerShort.forager)}`,
+  );
+  assert(
+    foragerShort.specFile === undefined,
+    "-f should not set specFile (reserved for forager)",
+  );
+
+  let specFileMissingPathThrew = false;
+  try {
+    parseArgs(["--spec-file"]);
+  } catch (err) {
+    specFileMissingPathThrew = true;
+    assert(
+      err instanceof Error && err.message.includes("--spec-file requires a path"),
+      `missing --spec-file path should throw, got ${String(err)}`,
+    );
+  }
+  assert(specFileMissingPathThrew, "missing --spec-file path should throw");
+
+  const specFileLoadDir = mkdtempSync(join(tmpdir(), "cook-specfile-selfcheck-"));
+  try {
+    const specPath = join(specFileLoadDir, "test-spec.md");
+    writeFileSync(specPath, "# My Spec\nDo something cool\n");
+    process.env.CURSOR_API_KEY = "test-key";
+    const specFileCfg = loadConfig(["--spec-file", "test-spec.md", "--cwd", specFileLoadDir]);
+    assert(
+      specFileCfg.spec === "# My Spec\nDo something cool\n",
+      `--spec-file should read file content relative to --cwd, got ${JSON.stringify(specFileCfg.spec)}`,
+    );
+  } finally {
+    rmSync(specFileLoadDir, { recursive: true, force: true });
+  }
+
+  const missingSpecFileDir = mkdtempSync(join(tmpdir(), "cook-specfile-missing-"));
+  try {
+    process.env.CURSOR_API_KEY = "test-key";
+    let threw = false;
+    try {
+      loadConfig(["--spec-file", "nope.md", "--cwd", missingSpecFileDir]);
+    } catch (err) {
+      threw = true;
+      assert(
+        err instanceof Error && err.message.includes("--spec-file not found"),
+        `missing spec file should throw 'not found', got ${String(err)}`,
+      );
+    }
+    assert(threw, "missing spec file should throw");
+  } finally {
+    rmSync(missingSpecFileDir, { recursive: true, force: true });
+  }
+
+  const emptySpecFileDir = mkdtempSync(join(tmpdir(), "cook-specfile-empty-"));
+  try {
+    writeFileSync(join(emptySpecFileDir, "empty.md"), "   \n  \n  ");
+    process.env.CURSOR_API_KEY = "test-key";
+    let threw = false;
+    try {
+      loadConfig(["--spec-file", "empty.md", "--cwd", emptySpecFileDir]);
+    } catch (err) {
+      threw = true;
+      assert(
+        err instanceof Error && err.message.includes("--spec-file is empty"),
+        `empty spec file should throw 'is empty', got ${String(err)}`,
+      );
+    }
+    assert(threw, "empty spec file should throw");
+  } finally {
+    rmSync(emptySpecFileDir, { recursive: true, force: true });
+  }
+
+  const bothSpecSourcesDir = mkdtempSync(join(tmpdir(), "cook-specfile-both-"));
+  try {
+    writeFileSync(join(bothSpecSourcesDir, "spec.md"), "from file\n");
+    process.env.CURSOR_API_KEY = "test-key";
+    let bothThrew = false;
+    try {
+      loadConfig([
+        "inline spec",
+        "--spec-file",
+        "spec.md",
+        "--cwd",
+        bothSpecSourcesDir,
+      ]);
+    } catch (err) {
+      bothThrew = true;
+      assert(
+        err instanceof Error &&
+          err.message.includes("cook accepts a positional spec or --spec-file, not both"),
+        `inline spec plus --spec-file should throw, got ${String(err)}`,
+      );
+    }
+    assert(bothThrew, "inline spec plus --spec-file should throw");
+  } finally {
+    rmSync(bothSpecSourcesDir, { recursive: true, force: true });
+  }
 
   const dryRun = parseArgs(["--dry-run", "ignored spec"]);
   assert(dryRun.dryRun, "--dry-run should set dryRun flag");
@@ -506,6 +656,7 @@ function runCliArgsSelfcheck(): void {
     ["probes", ["probes", "extra"]],
     ["dishes", ["dishes", "extra"]],
     ["status", ["status", "extra"]],
+    ["ui", ["ui", "extra"]],
   ] as const) {
     let unexpectedThrew = false;
     try {
@@ -616,6 +767,55 @@ function runCliArgsSelfcheck(): void {
     assert(helpCfg.help, "--help should work even with a malformed config file");
   } finally {
     rmSync(malformedDir, { recursive: true, force: true });
+  }
+
+  const envAllowDir = mkdtempSync(join(tmpdir(), "cook-env-allow-display-sleep-"));
+  try {
+    const prevAllowEnv = process.env.COOK_ALLOW_DISPLAY_SLEEP;
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "1";
+    try {
+      const envCfg = loadConfig(["ui", "--cwd", envAllowDir]);
+      assert(envCfg.allowDisplaySleep === true, "COOK_ALLOW_DISPLAY_SLEEP=1 should set allowDisplaySleep");
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "YES";
+    try {
+      const envYesCfg = loadConfig(["ui", "--cwd", envAllowDir]);
+      assert(
+        envYesCfg.allowDisplaySleep === true,
+        "COOK_ALLOW_DISPLAY_SLEEP=yes (case-insensitive) should set allowDisplaySleep",
+      );
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+
+    process.env.CURSOR_API_KEY = "test-key";
+    process.env.COOK_ALLOW_DISPLAY_SLEEP = "true";
+    try {
+      const runEnvCfg = loadConfig(["spec", "--cwd", envAllowDir]);
+      assert(
+        runEnvCfg.allowDisplaySleep === true,
+        "COOK_ALLOW_DISPLAY_SLEEP=true should forward allowDisplaySleep on run path",
+      );
+    } finally {
+      if (prevAllowEnv === undefined) {
+        delete process.env.COOK_ALLOW_DISPLAY_SLEEP;
+      } else {
+        process.env.COOK_ALLOW_DISPLAY_SLEEP = prevAllowEnv;
+      }
+    }
+  } finally {
+    rmSync(envAllowDir, { recursive: true, force: true });
   }
 }
 

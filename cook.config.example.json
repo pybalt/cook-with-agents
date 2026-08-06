@@ -28,7 +28,7 @@
   "maxIterations": 30,
   "maxFixAttemptsPerSlice": 5,
   "maxParallelSteps": 4,
-  "maxTransportRetries": 3,
+  "maxTransportRetries": 0,
   "maxSupervisorRestartsWithoutProgress": 5,
   "supervisorBackoffMaxMs": 1000,
   "persistExecutorSession": true,
