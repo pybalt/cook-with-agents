@@ -169,6 +169,9 @@ export function sessionHasAcceptedRankWork(session: SessionState): boolean {
   if ((session.cookedRankStepIds?.length ?? 0) > 0) {
     return true;
   }
+  if ((session.sliceIndex ?? 0) > 0) {
+    return true;
+  }
   return false;
 }
 

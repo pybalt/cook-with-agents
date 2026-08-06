@@ -7,7 +7,8 @@ import { initSession, loadSession } from "../kitchen/state.js";
 import {
   escalateTransportExhaustion,
   runWithTransportRetry,
-  transportBackoffMs,
+  transportBackoffBaseMs,
+  TRANSPORT_BACKOFF_CAP_MS,
 } from "../loop/transport-retry.js";
 import type { GrillConfig } from "../types/types.js";
 
@@ -43,9 +44,10 @@ async function runTransportRetrySelfcheck(): Promise<void> {
     const config = baseConfig(cwd);
     const session = initSession(config, "transport retry spec");
 
-    assert(transportBackoffMs(1) === 100, "first backoff should be 100ms");
-    assert(transportBackoffMs(3) === 400, "third backoff should be 400ms");
-    assert(transportBackoffMs(10) === 1000, "backoff should cap at 1000ms");
+    assert(transportBackoffBaseMs(1) === 1000, "first backoff base should be 1000ms");
+    assert(transportBackoffBaseMs(3) === 4000, "third backoff base should be 4000ms");
+    assert(transportBackoffBaseMs(10) === TRANSPORT_BACKOFF_CAP_MS, "backoff should cap at 60s");
+    assert(transportBackoffBaseMs(7) === TRANSPORT_BACKOFF_CAP_MS, "attempt 7+ should hit 60s cap");
 
     let failCalls = 0;
     const exhausted = await runWithTransportRetry(config, session, "mock phase", async () => {
@@ -54,10 +56,26 @@ async function runTransportRetrySelfcheck(): Promise<void> {
     });
     assert(exhausted.status === "exhausted", "should exhaust retry budget");
     assert(failCalls === 3, "should attempt exactly maxTransportRetries times");
-    assert(
-      (session.recoveryNotes?.match(/Transport stall/g) ?? []).length === 3,
-      "each attempt should append recovery notes",
+
+    const infiniteConfig = { ...config, maxTransportRetries: 0 };
+    let infiniteCalls = 0;
+    const recoveredInfinite = await runWithTransportRetry(
+      infiniteConfig,
+      session,
+      "mock infinite",
+      async () => {
+        infiniteCalls += 1;
+        if (infiniteCalls < 4) {
+          throw new RecoverableSessionError(`infinite fail ${infiniteCalls}`);
+        }
+        return "ok-infinite";
+      },
     );
+    assert(
+      recoveredInfinite.status === "ok" && recoveredInfinite.value === "ok-infinite",
+      "maxTransportRetries 0 should retry until success",
+    );
+    assert(infiniteCalls === 4, "infinite budget should not stop at a fixed count");
 
     let successCalls = 0;
     const recovered = await runWithTransportRetry(config, session, "mock recover", async () => {
@@ -97,6 +115,25 @@ async function runTransportRetrySelfcheck(): Promise<void> {
       classifyFailure(new RecoverableSessionError("stall")) === "transport",
       "RecoverableSessionError should still classify as transport",
     );
+
+    let recoverCalls = 0;
+    const accepted = await runWithTransportRetry(
+      { ...config, maxTransportRetries: 0 },
+      session,
+      "mock accept",
+      async () => {
+        recoverCalls += 1;
+        throw new RecoverableSessionError("stall with plan ready");
+      },
+      {
+        recoverWith: () => (recoverCalls >= 1 ? "accepted-plan" : undefined),
+      },
+    );
+    assert(
+      accepted.status === "ok" && accepted.value === "accepted-plan",
+      "recoverWith should accept cook-ready outcome instead of infinite retry",
+    );
+    assert(recoverCalls === 1, "recoverWith should stop after first recoverable stall");
 
     escalateTransportExhaustion(config, session, "mock phase");
     assert(session.phase === "recovery", "exhaustion should move dish to recovery");

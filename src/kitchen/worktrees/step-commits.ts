@@ -60,3 +60,11 @@ export function listChildStepCommits(
   if (!baseSha) return [];
   return listCommitsSinceBase(childPath, baseSha, git);
 }
+
+export function childHasCommitsSinceParentBase(
+  childPath: string,
+  parentBranch: string,
+  git: GitRunner = createProcessGitRunner(),
+): boolean {
+  return listChildStepCommits(childPath, parentBranch, git).length > 0;
+}

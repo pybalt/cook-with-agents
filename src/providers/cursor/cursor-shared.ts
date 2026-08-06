@@ -2,12 +2,14 @@ import type { SDKMessage } from "@cursor/sdk";
 import type { GrillConfig, ModelConfig } from "../../types/types.js";
 import { log } from "../../kitchen/state.js";
 import { RecoverableSessionError } from "../../agents/errors.js";
+import { isNodeTransportFailure, isTransientSdkFailure } from "../../agents/is-node-transport-failure.js";
 import {
   extractUsage,
   formatUsageLine,
   type AgentRole,
 } from "../../types/usage.js";
 import type { AgentRunHooks } from "../../agents/hooks.js";
+import { toRecoverableSessionError } from "./cursor-errors.js";
 
 const STREAM_TEXT_CAP = 4_000;
 
@@ -91,30 +93,6 @@ export async function drainRunEvents(
   }
 }
 
-type PromptResultLike = {
-  status?: string;
-  result?: string | null;
-};
-
-export function emitPromptResultEvents(
-  role: AgentRole,
-  result: PromptResultLike,
-  hooks?: AgentRunHooks,
-): void {
-  const onEvent = hooks?.onEvent;
-  if (!onEvent) return;
-  try {
-    if (result.status && result.status !== "completed") {
-      onEvent({ role, kind: "status", text: result.status });
-    }
-    const text = result.result?.trim();
-    if (text) {
-      onEvent({ role, kind: "assistant", text: capStreamText(text) });
-    }
-  } catch {
-  }
-}
-
 export const DEFAULT_AGENT_DEADLINE_MS = 45 * 60 * 1000;
 
 export function agentDeadlineMs(config: GrillConfig): number {
@@ -123,6 +101,39 @@ export function agentDeadlineMs(config: GrillConfig): number {
     return deadline;
   }
   return DEFAULT_AGENT_DEADLINE_MS;
+}
+
+export async function withUnhandledRejectionFence<T>(run: () => Promise<T>): Promise<T> {
+  let rejectFence: ((err: unknown) => void) | undefined;
+  const fence = new Promise<T>((_, reject) => {
+    rejectFence = reject;
+  });
+  const mapTransport = (reason: unknown): boolean => {
+    if (!(isNodeTransportFailure(reason) || isTransientSdkFailure(reason))) {
+      return false;
+    }
+    rejectFence?.(toRecoverableSessionError(reason));
+    return true;
+  };
+  const onRejection = (reason: unknown) => {
+    mapTransport(reason);
+  };
+  const onException = (err: unknown) => {
+    if (mapTransport(err)) {
+      return;
+    }
+    process.off("uncaughtException", onException);
+    console.error(err);
+    process.exit(1);
+  };
+  process.on("unhandledRejection", onRejection);
+  process.on("uncaughtException", onException);
+  try {
+    return await Promise.race([run(), fence]);
+  } finally {
+    process.off("unhandledRejection", onRejection);
+    process.off("uncaughtException", onException);
+  }
 }
 
 export async function withAgentDeadline<T>(
@@ -136,18 +147,20 @@ export async function withAgentDeadline<T>(
   let timedOut = false;
   let runPromise: Promise<T> | undefined;
   try {
-    runPromise = run();
-    const timeoutPromise = new Promise<T>((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        reject(
-          new RecoverableSessionError(
-            `${role} agent call exceeded deadline (${deadlineMs}ms)`,
-          ),
-        );
-      }, deadlineMs);
+    return await withUnhandledRejectionFence(async () => {
+      runPromise = run();
+      const timeoutPromise = new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(
+            new RecoverableSessionError(
+              `${role} agent call exceeded deadline (${deadlineMs}ms)`,
+            ),
+          );
+        }, deadlineMs);
+      });
+      return await Promise.race([runPromise, timeoutPromise]);
     });
-    return await Promise.race([runPromise, timeoutPromise]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);

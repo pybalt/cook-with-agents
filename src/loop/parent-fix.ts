@@ -14,6 +14,10 @@ import type { CookPort } from "./loop-ports.js";
 import { escalateTransportExhaustion } from "./transport-retry.js";
 import { runAgentPhaseCall } from "./agent-phase.js";
 import { failDishOnProviderFatal } from "./fail-dish.js";
+import {
+  buildDishTransportResumeBrief,
+  wrapPromptWithTransportResume,
+} from "../kitchen/transport-resume.js";
 
 export type ParentReviewFixOutcome =
   | { type: "fixed" }
@@ -66,7 +70,18 @@ export async function runParentReviewFix(
       harnessConfig,
       session,
       "parent review fix",
-      () => parentCook.send(fixPrompt),
+      (ctx) => {
+        const resumed =
+          ctx.attempt > 1
+            ? wrapPromptWithTransportResume(
+                fixPrompt,
+                buildDishTransportResumeBrief(harnessConfig, session.sessionId, {
+                  role: "cook",
+                }),
+              )
+            : fixPrompt;
+        return parentCook.send(resumed);
+      },
     );
     if (sendResult.status === "transport-exhausted") {
       return { type: "transport-exhausted" };

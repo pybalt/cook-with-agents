@@ -5,6 +5,7 @@ import type { CookSessionPort, CreateCookSessionParams } from "../../agents/prov
 import { RecoverableSessionError } from "../../agents/errors.js";
 import {
   isRecoverableCursorError,
+  throwMappedAgentRunFailure,
   toCookFatalError,
   toCookResumeFatalError,
   toRecoverableSessionError,
@@ -149,7 +150,7 @@ export class CursorCookSession implements CookSessionPort {
           await drainRunEvents(run, "cook", this.params.hooks);
           const result = await run.wait();
           if (result.status === "error") {
-            throw new Error(`cook run failed: ${result.result ?? result.id}`);
+            throwMappedAgentRunFailure("cook", result);
           }
           recordUsage(this.config, "cook", result, this.params.hooks);
           return result.result ?? "";
@@ -192,4 +193,4 @@ export class CursorCookSession implements CookSessionPort {
     await this.disposeAgent();
   }
 }
-
+

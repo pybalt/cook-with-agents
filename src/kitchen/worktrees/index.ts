@@ -71,6 +71,7 @@ export {
   commitWorktreeIfDirty,
 } from "./child-commit.js";
 export {
+  childHasCommitsSinceParentBase,
   isHarnessAuthoredCommit,
   listChildStepCommits,
   listCommitsSinceBase,

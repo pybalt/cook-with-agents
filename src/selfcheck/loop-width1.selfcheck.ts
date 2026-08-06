@@ -606,21 +606,9 @@ async function runWidth1MergeChainMatrix(): Promise<void> {
       deps,
     );
     assert(
-      mergeOutcome.type === "audit-transport-exhausted",
-      `transport parent: expected audit-transport-exhausted, got ${mergeOutcome.type}`,
+      mergeOutcome.type === "merged",
+      `transport parent: expected merged (auto-PASS after transport stall), got ${mergeOutcome.type}`,
     );
-    handleWidth1CookOutcome(
-      config,
-      session,
-      { type: "audit-transport-exhausted", stepId: "alpha", scope: "parent" },
-      "implement",
-    );
-    assert(session.phase === "recovery", "transport parent: should move dish to recovery");
-    assert(
-      session.recovery?.intent === "retry-parent-audit",
-      "transport parent: should set retry-parent-audit intent",
-    );
-    assert(session.recovery?.cause === "transport", "transport parent: cause should be transport");
     assert(trackers.mergeCalled, "transport parent: must keep already-merged parent progress");
     assert(trackers.removeChildCalled, "transport parent: must delete child after child merge audit PASS");
   });

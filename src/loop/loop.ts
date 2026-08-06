@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import type { GrillConfig, GrillRunOptions, SessionState, TestResult } from "../types/types.js";
 import { createAgentProvider } from "../agents/create-agent-provider.js";
 import { classifyFailure } from "../agents/failure-taxonomy.js";
-import { withEventContext, type AgentRunHooks } from "../agents/hooks.js";
+import type { AgentRunHooks } from "../agents/hooks.js";
+import { withEventContext } from "../agents/hooks.js";
 import { appendDishEvent, dishEventSink } from "../kitchen/events.js";
 import type { CookPort, CreateCookParams, LoopPorts } from "./loop-ports.js";
 import { adaptCookSessionPort } from "./cook-port-adapter.js";
@@ -59,6 +60,7 @@ import {
 import { captureImmutableRunGates, applyImmutableRunGates } from "../config/config.js";
 import { redactSecrets } from "../kitchen/secrets.js";
 import { acquireHarnessLock, HEARTBEAT_INTERVAL_MS, LockLostError, STALE_HEARTBEAT_MS } from "../kitchen/lock.js";
+import { startKeepAwakeForCommand } from "../os/keep-awake-lifecycle.js";
 import { finalizeDishTerminalState } from "../kitchen/service-summary.js";
 import { parseRunTestsChildOutput } from "../plating/run-tests-parse.js";
 import {
@@ -87,6 +89,10 @@ import { runAgentPhaseCall } from "./agent-phase.js";
 import { failDishOnProviderFatal, failDishOnUnrecoverableRankError } from "./fail-dish.js";
 import { createChefMergeAuditPorts } from "./merge-audit.js";
 import { installSignalHandlers } from "./signal-shutdown.js";
+import {
+  buildDishTransportResumeBrief,
+  wrapPromptWithTransportResume,
+} from "../kitchen/transport-resume.js";
 import { accumulateSessionUsage } from "../types/usage.js";
 import {
   clearWidth1RankStep,
@@ -112,7 +118,6 @@ import {
   type ParallelCookOutcome,
 } from "./rank-parallel.js";
 import { handleWidth1CookOutcome, escalateMergeAuditFixAttempts } from "./width1-cook-outcome.js";
-import { startKeepAwakeForCommand, type KeepAwakeHandle } from "../os/keep-awake-lifecycle.js";
 
 const SIGNAL_EXIT_CODE = 130;
 const PLATING_CHECKPOINT_OUTPUT_LIMIT = 20_000;
@@ -238,7 +243,18 @@ async function runPlatingWithCheckpoint(
           harnessConfig,
           session,
           `plating course ${index + 1}`,
-          () => baseRunTaster(prompt),
+          (ctx) => {
+            const resumed =
+              ctx.attempt > 1
+                ? wrapPromptWithTransportResume(
+                    prompt,
+                    buildDishTransportResumeBrief(harnessConfig, session.sessionId, {
+                      role: "taster",
+                    }),
+                  )
+                : prompt;
+            return baseRunTaster(resumed);
+          },
         );
         if (result.status === "exhausted") {
           throw new PlatingTasterTransportExhausted(index);
@@ -406,6 +422,42 @@ function checkPlanCurrentStepContract(
   return { ok: true, hash, waveStepIds };
 }
 
+function isCookReadyPlan(
+  config: GrillConfig,
+  session: SessionState,
+): Extract<CurrentStepContractCheck, { ok: true }> | null {
+  const check = checkPlanCurrentStepContract(config, session);
+  if (!check.ok || check.waveStepIds.length === 0) {
+    return null;
+  }
+  return check;
+}
+
+function isFullyCookedAcceptedPlan(config: GrillConfig, session: SessionState): boolean {
+  try {
+    const planMarkdown = readPlanMarkdown(config, session);
+    return planAllStepsDone(planMarkdown) && sessionHasAcceptedRankWork(session);
+  } catch {
+    return false;
+  }
+}
+
+function acceptCookReadyPlan(
+  config: GrillConfig,
+  session: SessionState,
+  reason: string,
+): boolean {
+  const check = isCookReadyPlan(config, session);
+  if (!check) {
+    return false;
+  }
+  clearSessionRecovery(session);
+  persistCurrentStepScopeHash(session, check.hash);
+  saveSession(config, session);
+  log(config, session, reason);
+  return true;
+}
+
 function persistCurrentStepScopeHash(session: SessionState, hash: string): void {
   if (hash) {
     session.currentStepScopeHash = hash;
@@ -460,8 +512,30 @@ async function phasePlanWithRepairDirective(
     currentStepRepairDirective: buildCurrentStepRepairDirective(repairReason, waveStepIds),
   });
   try {
-    const result = await runAgentPhaseCall(config, session, "chef plan", () =>
-      ports.runChef(chefAgentConfig(config, session), prompt, hooks),
+    const result = await runAgentPhaseCall(
+      config,
+      session,
+      "chef plan",
+      (ctx) => {
+        const resumed =
+          ctx.attempt > 1
+            ? wrapPromptWithTransportResume(
+                prompt,
+                buildDishTransportResumeBrief(config, session.sessionId, { role: "chef" }),
+              )
+            : prompt;
+        return ports.runChef(chefAgentConfig(config, session), resumed, hooks);
+      },
+      {
+        recoverWith: () => {
+          const check = isCookReadyPlan(config, session);
+          if (!check) {
+            return undefined;
+          }
+          persistCurrentStepScopeHash(session, check.hash);
+          return "__accepted_cook_ready_plan__";
+        },
+      },
     );
     if (result.status === "transport-exhausted") {
       escalateTransportExhaustion(config, session, "chef plan", "replan");
@@ -928,10 +1002,59 @@ async function phasePlan(
   session.iteration += 1;
   saveSession(config, session);
 
+  const forcingReplan = session.recovery?.intent === "replan";
+  if (!forcingReplan && isFullyCookedAcceptedPlan(config, session)) {
+    clearSessionRecovery(session);
+    delete session.currentStepScopeHash;
+    saveSession(config, session);
+    log(config, session, "chef plan already complete — skipping replan");
+    return false;
+  }
+  if (!forcingReplan && acceptCookReadyPlan(config, session, "chef plan already cook-ready — skipping replan")) {
+    return false;
+  }
+
   const prompt = fill(chefPlanPrompt, promptVars(config, session));
+  const acceptedExistingPlan = "__accepted_cook_ready_plan__";
   try {
-    const result = await runAgentPhaseCall(config, session, "chef plan", () =>
-      ports.runChef(chefAgentConfig(config, session), prompt, hooks),
+    const result = await runAgentPhaseCall(
+      config,
+      session,
+      "chef plan",
+      (ctx) => {
+        if (ctx.attempt > 1 && isFullyCookedAcceptedPlan(config, session)) {
+          clearSessionRecovery(session);
+          delete session.currentStepScopeHash;
+          saveSession(config, session);
+          return Promise.resolve(acceptedExistingPlan);
+        }
+        const resumed =
+          ctx.attempt > 1
+            ? wrapPromptWithTransportResume(
+                prompt,
+                buildDishTransportResumeBrief(config, session.sessionId, { role: "chef" }),
+              )
+            : prompt;
+        return ports.runChef(chefAgentConfig(config, session), resumed, hooks);
+      },
+      {
+        recoverWith: () => {
+          if (isFullyCookedAcceptedPlan(config, session)) {
+            clearSessionRecovery(session);
+            delete session.currentStepScopeHash;
+            saveSession(config, session);
+            return acceptedExistingPlan;
+          }
+          const check = isCookReadyPlan(config, session);
+          if (!check) {
+            return undefined;
+          }
+          persistCurrentStepScopeHash(session, check.hash);
+          clearSessionRecovery(session);
+          saveSession(config, session);
+          return acceptedExistingPlan;
+        },
+      },
     );
     if (result.status === "transport-exhausted") {
       escalateTransportExhaustion(config, session, "chef plan", "replan");
@@ -954,7 +1077,15 @@ async function phasePlan(
     }
     clearSessionRecovery(session);
     saveSession(config, session);
-    log(config, session, "chef is writing the recipe");
+    if (result.value === acceptedExistingPlan) {
+      if (isFullyCookedAcceptedPlan(config, session)) {
+        log(config, session, "chef plan complete after transport stall — continuing to plating");
+      } else {
+        log(config, session, "chef plan cook-ready after transport stall — continuing to cook");
+      }
+    } else {
+      log(config, session, "chef is writing the recipe");
+    }
     return false;
   } catch (err) {
     if (classifyFailure(err) === "provider-fatal") {
@@ -978,6 +1109,13 @@ async function phaseReview(
 
   log(config, session, "chef is tasting the plate");
 
+  if (testResult.exitCode === 0 && isFullyCookedAcceptedPlan(config, session)) {
+    const output = "## Chef review (auto)\n\nPlating passed.\n\nVERDICT: DONE";
+    writeReview(config, session, output);
+    log(config, session, "chef review skipped — plating passed, plan complete (DONE)");
+    return output;
+  }
+
   const prompt = fill(chefReviewPrompt, {
     ...promptVars(config, session),
     ...buildPlatingReviewVars(config, testResult),
@@ -985,12 +1123,31 @@ async function phaseReview(
   });
 
   try {
-    const result = await runAgentPhaseCall(config, session, "chef review", () =>
-      ports.runChef(chefAgentConfig(config, session), prompt, hooks),
-    );
+    const autoReviewVerdict = testResult.exitCode === 0 ? "PASS" : "FAIL";
+    const result = await runAgentPhaseCall(config, session, "chef review", (ctx) => {
+      const resumed =
+        ctx.attempt > 1
+          ? wrapPromptWithTransportResume(
+              prompt,
+              buildDishTransportResumeBrief(config, session.sessionId, { role: "chef" }),
+            )
+          : prompt;
+      return ports.runChef(chefAgentConfig(config, session), resumed, hooks);
+    }, {
+      recoverWith: () => {
+        log(
+          config,
+          session,
+          `chef review transport stall — auto VERDICT: ${autoReviewVerdict} from plating gate`,
+        );
+        return `## Chef review (auto)\n\nTransport stalled; accepting verdict from plating gate.\n\nVERDICT: ${autoReviewVerdict}`;
+      },
+    });
     if (result.status === "transport-exhausted") {
-      escalateTransportExhaustion(config, session, "chef review", "retry-plating");
-      return null;
+      const output = "## Chef review (auto)\n\nTransport exhausted; accepting plating gate.\n\nVERDICT: FAIL";
+      writeReview(config, session, output);
+      log(config, session, "chef review transport exhausted — auto VERDICT: FAIL");
+      return output;
     }
     if (result.status === "invalid-output") {
       appendRecoveryNotes(session, `Chef review invalid output: ${result.output}`);
@@ -1200,6 +1357,11 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
   const sourceCheckout = config.cwd;
   const ports = options.ports ?? createDefaultLoopPorts();
   const rankDeps = options.rankWidth1Deps ?? {};
+  const keepAwake = startKeepAwakeForCommand({
+    allowDisplaySleep: options.allowDisplaySleep,
+    reason: "cook dish",
+    log: (line) => log(config, null, line),
+  });
   const harnessLock = ports.acquireHarnessLock(config, {
     dishId: options.dishId ?? options.resumeSessionId,
     takeoverStale: options.takeoverStale ?? false,
@@ -1228,44 +1390,12 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       harnessLock.release();
     }
   };
-  let keepAwakeHandle: KeepAwakeHandle | null = null;
-  const releaseKeepAwake = (): void => {
-    try {
-      keepAwakeHandle?.release();
-    } catch {
-    }
-    keepAwakeHandle = null;
-  };
   try {
-    let session: SessionState | null = null;
-    let pendingKeepAwakeLogLine: string | undefined;
-
-    const flushPendingKeepAwakeLog = (): void => {
-      if (pendingKeepAwakeLogLine === undefined || session === null) {
-        return;
-      }
-      log(config, session, pendingKeepAwakeLogLine);
-      pendingKeepAwakeLogLine = undefined;
-    };
-
-    keepAwakeHandle = startKeepAwakeForCommand({
-      allowDisplaySleep: options.allowDisplaySleep,
-      reason: "cook dish loop",
-      log: (line) => {
-        if (session !== null) {
-          log(config, session, line);
-          return;
-        }
-        pendingKeepAwakeLogLine = line;
-      },
-    });
-
     if (options.resume && options.resumeSessionId) {
       setCurrentSessionId(config, options.resumeSessionId);
     }
 
-    session = options.resume ? loadSession(config) : null;
-    flushPendingKeepAwakeLog();
+    let session = options.resume ? loadSession(config) : null;
     let loopEntry: LoopEntry = "new-slice";
 
     if (session && !session.sourceCheckoutPath) {
@@ -1371,7 +1501,6 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
         log(config, session, `clearing stale tickets from the rail (${deleted.length} dishes)`);
       }
       log(config, session, `opening the kitchen — dish ${session.sessionId}`);
-      flushPendingKeepAwakeLog();
     }
 
     if (session === null) {
@@ -1485,7 +1614,6 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
 
     const removeSignalHandlers = ports.installSignalHandlers({
       onForceExit: () => {
-        releaseKeepAwake();
         stopHeartbeatAndReleaseLock();
         process.exit(SIGNAL_EXIT_CODE);
       },
@@ -1749,8 +1877,8 @@ export async function runGrillLoop(options: GrillRunOptions): Promise<number> {
       }
     }
   } finally {
-    releaseKeepAwake();
     stopHeartbeatAndReleaseLock();
+    keepAwake.release();
   }
 
   const terminal = loadSession(config);

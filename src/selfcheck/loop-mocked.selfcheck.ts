@@ -293,10 +293,16 @@ async function runPassThenDoneSelfcheck(): Promise<void> {
       tracker.planChefCwd === loaded.parentWorktreePath,
       "chef plan should use parent cwd",
     );
-    assert(
-      tracker.reviewChefCwd === loaded.parentWorktreePath,
-      "chef review should use parent cwd",
-    );
+    const reviewPath = pathFor(options, loaded.sessionId, "REVIEW.md");
+    assert(existsSync(reviewPath), "REVIEW should exist under source-checkout dish dir");
+    const reviewBody = readFileSync(reviewPath, "utf8");
+    assert(reviewBody.includes("VERDICT: DONE"), "DONE should write VERDICT: DONE to REVIEW");
+    if (tracker.reviewChefCwd !== null) {
+      assert(
+        tracker.reviewChefCwd === loaded.parentWorktreePath,
+        "chef review should use parent cwd when invoked",
+      );
+    }
     assert(
       tracker.lastCookCwd !== null && tracker.lastCookCwd !== loaded.parentWorktreePath,
       "cook should run in child cwd, not parent",
@@ -308,8 +314,6 @@ async function runPassThenDoneSelfcheck(): Promise<void> {
     const plan = readFileSync(planPath, "utf8");
     assert(plan.includes("- [x] Step 0:"), "PASS should mark step 0 complete in PLAN");
     assert(plan.includes("(none — recipe complete)"), "DONE should finalize PLAN");
-    const reviewPath = pathFor(options, loaded.sessionId, "REVIEW.md");
-    assert(existsSync(reviewPath), "REVIEW should exist under source-checkout dish dir");
     const nestedPlan = join(
       loaded.parentWorktreePath!,
       options.kitchenDir,
@@ -817,6 +821,55 @@ async function runParentAuditRetryFixThenPassSelfcheck(): Promise<void> {
   });
 }
 
+async function runCookReadyPlanSkipsChefSelfcheck(): Promise<void> {
+  await withTempHarness(async (cwd) => {
+    let sessionRef: SessionState | null = null;
+    const tracker = makeTracker();
+    const removed = { removedStepIds: [] as string[] };
+    const options = makeBaseOptions(cwd, {} as LoopPorts, {
+      resume: true,
+      maxTransportRetries: 0,
+    });
+    const session = initSession(options, options.spec);
+    session.phase = "plan";
+    saveSession(options, session);
+    writeFileSync(pathFor(options, session.sessionId, "PLAN.md"), mockPlanForSlice(0));
+    sessionRef = session;
+
+    let planChefCalls = 0;
+    const basePorts = createMockPorts(
+      options,
+      () => sessionRef ?? loadSession(options),
+      ["VERDICT: DONE"],
+      ["implemented"],
+      tracker,
+    );
+    options.ports = {
+      ...basePorts,
+      runChef: async (cfg, prompt) => {
+        if (!isReviewPrompt(prompt)) {
+          planChefCalls += 1;
+          throw new RecoverableSessionError("should not replan when PLAN is cook-ready");
+        }
+        return basePorts.runChef(cfg, prompt);
+      },
+    };
+    options.rankWidth1Deps = createMockRankDeps(cwd, options, removed);
+
+    const exitCode = await runGrillLoop(options);
+    assert(exitCode === 0, "cook-ready PLAN skip should finish the dish");
+    assert(planChefCalls === 0, "cook-ready PLAN must skip chef plan and not stall forever");
+
+    const loaded = loadSession(options);
+    if (!loaded) {
+      throw new Error("loop-mocked selfcheck failed: session should exist after cook-ready skip");
+    }
+    sessionRef = loaded;
+    assert(loaded.phase === "done", "cook-ready skip should reach done");
+    assert(tracker.lastCookCwd !== null, "cooks should run after accepting cook-ready PLAN");
+  });
+}
+
 async function runLoopMockedSelfcheck(): Promise<void> {
   await runPassThenDoneSelfcheck();
   await runDriftedCurrentStepRepairSelfcheck();
@@ -827,6 +880,7 @@ async function runLoopMockedSelfcheck(): Promise<void> {
   await runBlockedSelfcheck();
   await runShutdownCancelsChildSelfcheck();
   await runTransportExhaustionSelfcheck();
+  await runCookReadyPlanSkipsChefSelfcheck();
   await runParentAuditRetryPassSelfcheck();
   await runParentAuditRetryFixThenPassSelfcheck();
 }

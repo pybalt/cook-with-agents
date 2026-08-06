@@ -3,7 +3,7 @@ import {
   AgentNotFoundError,
   CursorAgentError,
 } from "@cursor/sdk";
-import { isNodeTransportFailure } from "../../agents/is-node-transport-failure.js";
+import { isNodeTransportFailure, isTransientSdkFailure } from "../../agents/is-node-transport-failure.js";
 import { ProviderFatalError, RecoverableSessionError } from "../../agents/errors.js";
 
 export type ProviderErrorClass = "recoverable" | "fatal";
@@ -44,7 +44,7 @@ export function classifyProviderError(err: unknown): ProviderErrorClass {
   if (isTransientServerError(err)) {
     return "recoverable";
   }
-  if (isNodeTransportFailure(err)) {
+  if (isNodeTransportFailure(err) || isTransientSdkFailure(err)) {
     return "recoverable";
   }
   if (err instanceof CursorAgentError) {
@@ -100,6 +100,15 @@ export function formatAgentRunFailure(
     }
   }
   return parts.join(": ");
+}
+
+export function throwMappedAgentRunFailure(role: string, result: AgentRunResultLike): never {
+  const message = formatAgentRunFailure(role, result);
+  const err = new Error(message);
+  if (isNodeTransportFailure(err) || isTransientSdkFailure(err)) {
+    throw toRecoverableSessionError(err);
+  }
+  throw err;
 }
 
 export function toProviderStartupFatalError(err: unknown, role: string): Error {
